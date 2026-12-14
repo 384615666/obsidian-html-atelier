@@ -330,13 +330,23 @@ export default class HtmlAtelier extends Plugin {
   return false;
  }
 
+ // 防抖期间会话可能仍然是 clean。先收取已确认的源码;若仍在选词或因
+ // 多窗口分叉无法提交,按存在本地编辑处理,不能把新磁盘版本当作编辑基准。
+ private applyExternalChange(session:DocumentSession,disk:string):boolean{
+  const pendingLocal=session.operation==='idle'&&disk!==session.baseSource&&
+   this.htmlViews().some(v=>v.session===session&&!v.flushSourceSync(false));
+  return session.externalChange(disk,pendingLocal)!==null;
+ }
+
  // 保存期间被排队的外部变化:保存一结束就读取磁盘补发,否则它会随标记一起被丢掉,
  // 会话自认干净而磁盘已是对方版本,下一次保存即覆盖(审计 round4 BUG 21)。
  private async drainQueuedExternal(file:TFile,session:DocumentSession):Promise<void>{
   if(!session.hasQueuedExternal||session.operation!=='idle')return;
   session.consumeQueuedExternal();
   const disk=await this.readOrNull(file);
-  if(disk!==null)session.externalChange(disk);
+  if(disk!==null&&this.applyExternalChange(session,disk)){
+   for(const v of this.htmlViews())if(v.session===session)v.renderFrame(true);
+  }
  }
 
  // 命令检查阶段只读取状态。真正撤销前先提交本轮输入,即使它是第一笔编辑。
@@ -621,10 +631,10 @@ export default class HtmlAtelier extends Plugin {
      let changed=false;
      const disk=await this.app.vault.read(file).catch(()=>null);
      if(disk===null){session.markMissing();changed=true;}
-     else changed=session.externalChange(disk)!==null;
+     else changed=this.applyExternalChange(session,disk);
      if(!changed&&session.hasQueuedExternal&&session.operation==='idle'){
       const disk2=await this.app.vault.read(file).catch(()=>null);
-      if(disk2!==null)changed=session.externalChange(disk2)!==null;
+      if(disk2!==null)changed=this.applyExternalChange(session,disk2);
      }
      if(changed){
       for(const v of this.htmlViews())if(v.session===session)v.renderFrame(true);

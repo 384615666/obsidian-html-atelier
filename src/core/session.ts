@@ -131,10 +131,11 @@ export class DocumentSession {
  // 外部变化（vault modify）。operation 非 idle 时排队，由保存结束后宿主补发。
  // 干净内容的外部更新：采用磁盘版本，递增 revision 并开启新 epoch（旧历史丢弃并返回）。
  // 有本地改动：进入 conflict，Local 保留，普通保存禁用。
- externalChange(diskSource:string):{adopted:boolean; droppedHistory:HistoryEvent[]}|null {
+ // pendingLocal:编辑器还有尚不能提交的输入(例如正在选词),此时即使工作副本未变也不能前移基准。
+ externalChange(diskSource:string,pendingLocal=false):{adopted:boolean; droppedHistory:HistoryEvent[]}|null {
   if(this.operation!=='idle'){this.pendingExternal=true;return null;}
   if(diskSource===this.baseSource)return null;
-  if(this.workingSource===this.baseSource){
+  if(!pendingLocal&&this.contentState!=='conflict'&&this.workingSource===this.baseSource){
    const dropped=this.controller.resetForExternalLoad(diskSource);
    this.workingSource=diskSource;this.baseSource=diskSource;this.baseHash=fingerprint(diskSource);
    this.contentState='clean';

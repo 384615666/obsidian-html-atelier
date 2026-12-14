@@ -119,5 +119,51 @@ export async function checkSourceEditor(page){
  });
  const last='拼D'+savedDoc;
  assert.deepEqual(shared,['E'+last,false,'FE'+last,'GE'+last,last]);
- console.log('Source editor checks passed: mode defaults, sidebar targeting, immediate save/save-as, undo/redo, saved-only browser, IME.');
+ // 普通 modify 与保存后补发的 modify 必须共用同一道保护。
+ await page.reload();
+ await page.waitForFunction(()=>window.ready);
+ const external=await page.evaluate(async()=>{
+  const h=window.harness,v=h.main.view;
+  v.setMode('source');
+  v.sourceEditor.view.dispatch({changes:{from:0,insert:'local'}});
+  h.files.set(v.file.path,'remote');
+  h.emit('modify',v.file);
+  await new Promise(resolve=>setTimeout(resolve,0));
+  return [v.session.contentState,v.session.baseSource===h.source,v.session.workingSource==='local'+h.source,h.files.get(v.file.path)];
+ });
+ assert.deepEqual(external,['conflict',true,true,'remote']);
+
+ await page.reload();
+ await page.waitForFunction(()=>window.ready);
+ const queued=await page.evaluate(async()=>{
+  const h=window.harness,v=h.main.view;
+  v.setMode('source');
+  const cm=v.sourceEditor.view;
+  cm.dispatch({changes:{from:0,insert:'saved'}});
+  let release;
+  h.plugin.app.vault.process=async(file,decide)=>{
+   const next=decide(h.files.get(file.path));
+   h.files.set(file.path,next);
+   // 本地写入之后、保存 Promise 完成之前,其他程序又改了文件。
+   h.files.set(file.path,'remote');
+   h.emit('modify',file);
+   await new Promise(resolve=>{release=resolve;});
+   return next;
+  };
+  const saving=h.plugin.saveFile(v.file,v.session);
+  await new Promise(resolve=>setTimeout(resolve,0));
+  const wasQueued=v.session.hasQueuedExternal;
+  cm.contentDOM.dispatchEvent(new CompositionEvent('compositionstart',{bubbles:true}));
+  cm.dispatch({changes:{from:0,insert:'pin'}});
+  release();
+  await saving;
+  const base='saved'+h.source;
+  const during=[wasQueued,v.session.contentState,v.session.workingSource===base,v.sourceEditor.getDoc()==='pin'+base];
+  cm.dispatch({changes:{from:0,to:3,insert:'拼'}});
+  cm.contentDOM.dispatchEvent(new CompositionEvent('compositionend',{data:'拼',bubbles:true}));
+  v.setMode('split');
+  return [during,v.session.baseSource===base,v.session.workingSource==='拼'+base,h.files.get(v.file.path)];
+ });
+ assert.deepEqual(queued,[[true,'conflict',true,true],true,true,'remote']);
+ console.log('Source editor checks passed: mode defaults, sidebar targeting, immediate save/save-as, undo/redo, saved-only browser, IME, shared files, external edits.');
 }
