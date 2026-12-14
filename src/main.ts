@@ -499,9 +499,10 @@ export default class HtmlAtelier extends Plugin {
  }
 
  private async refreshDependentViews(){
-  const paths=[...this.pendingAssets];
-  this.pendingAssets.clear();
-  if(!paths.length)return;
+  if(!this.pendingAssets.size)return;
+  // 先切换到下一批,避免异步读取 CSS 期间的新事件混进当前遍历。
+  const paths=this.pendingAssets;
+  this.pendingAssets=new Set<string>();
   const readCss=async(p:string):Promise<string|null>=>{
    const f=this.app.vault.getAbstractFileByPath(p);
    if(!(f instanceof TFile))return null;
@@ -510,10 +511,10 @@ export default class HtmlAtelier extends Plugin {
   for(const v of this.htmlViews()){
    const session=v.session;
    if(!session||!v.file)continue;
+   const pagePath=v.file.path;
    try{
-    for(const p of paths){
-     if(await isPageDependency(p,session.workingSource,v.file.path,readCss)){v.renderFrame(true);break;}
-    }
+    const affected=await isPageDependency(paths,session.workingSource,pagePath,readCss);
+    if(affected&&v.session===session&&v.file?.path===pagePath)v.renderFrame(true);
    }catch(e){console.error(e);}
   }
  }

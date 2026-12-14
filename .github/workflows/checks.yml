@@ -1,0 +1,24 @@
+name: Pull request checks
+
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24
+          cache: npm
+      # 锁文件使用镜像地址。CI 从官方源下载,仍按锁文件的版本和完整性校验安装。
+      - run: npm ci --ignore-scripts --registry=https://registry.npmjs.org/ --replace-registry-host=always --no-audit --no-fund
+      - run: npm run check
+      - run: npm test
+      - run: npm run build

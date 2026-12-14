@@ -2,6 +2,7 @@ import {FileView, Menu, Notice, TFile, WorkspaceLeaf} from 'obsidian';
 type ViewStateResultLike=Parameters<FileView['setState']>[1];
 import {ViewToolbar,ToolbarTarget,ToolbarMode,showMenuAt} from './toolbar';
 import {renderSelectionBoxes} from './selectionOverlay';
+import {previewText} from './previewText';
 import {DocumentSession} from '../core/session';
 import {TextPatch,PatchError} from '../core/patch';
 import {parseDocument,makePreview,markerRegex,DocumentModel} from '../model';
@@ -847,10 +848,9 @@ export class HtmlFileView extends FileView {
   // 脚本模式帧跨源,没有可原地更新的文本节点:内容变化(源码编辑/撤销/替换)
   // 只能重建预览,否则预览永远停在旧内容
   if(this.callbacks.settings().preview.allowScripts){this.renderFrame(false);return;}
-  const model=this.currentModel();
+  const text=previewText(this.session,'workingSource');
   for(const [id,node] of this.textNodes){
-   const seg=model.segments.find(x=>x.id===id);
-   const value=seg?.text??'';
+   const value=text.get(id)??'';
    if(node.data!==value)node.data=value;
   }
   this.drawSelection();
@@ -901,13 +901,9 @@ export class HtmlFileView extends FileView {
  private changedSegmentIds():Set<string>{
   const out=new Set<string>();
   if(!this.session)return out;
-  const base=parseDocument(this.session.baseSource);
-  const work=parseDocument(this.session.workingSource);
-  const before=new Map(base.segments.map(s=>[s.id,s.text]));
-  for(const seg of work.segments){
-   const old=before.get(seg.id);
-   if(old===undefined||old!==seg.text)out.add(seg.id);
-  }
+  const before=previewText(this.session,'baseSource');
+  const work=previewText(this.session,'workingSource');
+  for(const [id,text] of work)if(before.get(id)!==text)out.add(id);
   return out;
  }
 
