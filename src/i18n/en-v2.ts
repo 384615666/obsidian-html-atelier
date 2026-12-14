@@ -60,6 +60,7 @@ export const enV2:Partial<Record<TranslationKey,string>>={
  draftManagerOpen:'Open original',draftManagerDiscard:'Discard selected drafts',draftManagerSearch:'Search drafts…',
  draftManagerStatusConflict:'Conflict',draftManagerStatusMissing:'Original missing',draftManagerStatusNormal:'Normal',
  draftManagerConfirmDiscard:'Discard {n} selected drafts? Original files are not touched.',
+ draftManagerDiscardResult:'Drafts discarded: {ok}. Failed: {failed}.',
  draftManagerStorageWarning:'Drafts total about {total}MiB, over the {limit}MiB warning threshold; consider deleting drafts you no longer need.',
  draftsAskOnClose:'{path} has unsaved changes. Write them to the file now? (Cancel keeps the draft)',
  saveAsTitle:'Save as',saveAsName:'File name',saveAsFolder:'Folder',saveAsRebase:'Keep resources and links pointing at originals',

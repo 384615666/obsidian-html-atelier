@@ -188,8 +188,8 @@ export class DraftManagerModal extends Modal {
     .filter(Boolean);
    if(!selected.length)return;
    if(!window.confirm(this.t('draftManagerConfirmDiscard',{n:String(selected.length)})))return;
-   const {ok}=await this.drafts.discardMany(selected);
-   new Notice(`${ok.length}`);
+   const {ok,failed}=await this.drafts.discardMany(selected);
+   new Notice(this.t('draftManagerDiscardResult',{ok:String(ok.length),failed:String(failed.length)}));
    void this.render();
   })();});
   await this.render();

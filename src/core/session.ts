@@ -30,7 +30,8 @@ export interface ApplyEditOptions {
  now?:number;
 }
 
-export const CONFLICT_SENTINEL=Symbol('html-atelier-conflict');
+// 适配器按对象身份识别中止,不能把同名 I/O 错误误判为冲突。
+export const CONFLICT_SENTINEL=new Error('html-atelier-conflict');
 
 // 每文件内容会话（报告 §12.2/12.4）：
 // - workingSource 是唯一内容真相；dirty = workingSource !== baseSource（保持"改回原文即 clean"）；

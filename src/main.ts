@@ -1,5 +1,5 @@
 import {MarkdownView, Notice, Plugin, TFile, WorkspaceLeaf} from 'obsidian';
-import {DocumentSession} from './core/session';
+import {CONFLICT_SENTINEL,DocumentSession,type SessionIO} from './core/session';
 import {TextPatch} from './core/patch';
 import {AtelierSettings,normalizeSettings} from './settings/schema';
 import {AtelierSettingTab} from './settings/tab';
@@ -68,7 +68,7 @@ export default class HtmlAtelier extends Plugin {
   // 全部服务先构造,再执行一次性迁移(迁移依赖 drafts;顺序错误会在有旧草稿的库中
   // 中断 onload,导致视图/命令全部未注册——实测教训)
   this.sidebar=new SidebarCoordinator(this.app,()=>this.settings,this.t);
-  this.drafts=new DraftsService(this.app,()=>this.settings,getDeviceId());
+  this.drafts=new DraftsService(this.app,()=>this.settings,getDeviceId(),path=>this.sessions.get(path));
   // 草稿状态多在防抖定时器里异步变化,面板必须被通知到,否则改字后一直显示"待备份"
   this.drafts.onStatusChange=()=>this.refreshPanels();
   this.noteRef=new NoteReferenceService(this.app,this.t);
@@ -270,8 +270,9 @@ export default class HtmlAtelier extends Plugin {
  }
  private async loadSession(file:TFile):Promise<DocumentSession>{
   const disk=await this.app.vault.read(file);
-  const recovered=await this.drafts.recover(file).catch(()=>null);
-  const session=new DocumentSession(file.path,disk,recovered?.workingSource??disk,
+  // 磁盘快照是 Remote,不是草稿的共同基准。否则重开后合并会把磁盘独有的改动当成本地删除。
+  const recovered=await this.drafts.recover(file,disk).catch(()=>null);
+  const session=new DocumentSession(file.path,recovered?.baseSource??disk,recovered?.workingSource??disk,
    {maxEvents:this.settings.editor.historyLimit,maxBytes:32*1024*1024,mergeDelayMs:this.settings.editor.mergeDelayMs},
    // nowRevision 必须继承草稿里的 revision:草稿层按单调 revision 拒绝旧写入,新会话若从 0 开始,
    // 则重开后前 N 次编辑(N = 上次会话最终 revision)全部被拒、备份静默失效
@@ -289,15 +290,19 @@ export default class HtmlAtelier extends Plugin {
   const view=this.activeHtmlView();
   for(const v of this.htmlViews())if(v.session===session&&!v.flushSourceSync())return false;
   if(view?.session===session)view.saveFocus();
-  const io={process:async(decide:(current:string)=>string|null)=>{
-   let result:'written'|'conflict'='conflict';
-   await this.app.vault.process(file,current=>{
-    const next=decide(current);
-    if(next===null)throw new Error('html-atelier-conflict');
-    result='written';
-    return next;
-   });
-   return result;
+  const io:SessionIO={process:async decide=>{
+   try{
+    await this.app.vault.process(file,current=>{
+     const next=decide(current);
+     // 返回 current 也会触发一次写入。仅用专属哨兵中断事务,其余异常交给会话处理。
+     if(next===null)throw CONFLICT_SENTINEL;
+     return next;
+    });
+    return 'written';
+   }catch(e){
+    if(e===CONFLICT_SENTINEL)return 'conflict';
+    throw e;
+   }
   }};
   const outcome=await session.save(io);
   if(outcome.result==='written'){
@@ -639,8 +644,7 @@ export default class HtmlAtelier extends Plugin {
     this.sessions.delete(oldPath);
     this.sessions.set(file.path,session);
     (session as {filePath:string}).filePath=file.path;
-    void this.drafts.flush(session);
-    void this.drafts.storeRef.removeDraft(oldPath);
+    void this.drafts.flush(session,oldPath);
    }
   }));
   this.registerEvent(this.app.vault.on('delete',file=>{

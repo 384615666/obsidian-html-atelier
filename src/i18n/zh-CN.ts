@@ -119,6 +119,7 @@ export const zhCN2={
  draftManagerOpen:'打开原文件',draftManagerDiscard:'丢弃所选草稿',draftManagerSearch:'搜索草稿…',
  draftManagerStatusConflict:'冲突',draftManagerStatusMissing:'原文件缺失',draftManagerStatusNormal:'正常',
  draftManagerConfirmDiscard:'确定丢弃所选 {n} 份草稿?原文件不受影响。',
+ draftManagerDiscardResult:'已丢弃 {ok} 份草稿,删除失败 {failed} 份。',
  draftManagerStorageWarning:'草稿总量约 {total}MiB,已超过提醒阈值 {limit}MiB;建议清理不再需要的草稿。',
  draftsAskOnClose:'{path} 有未保存的修改;现在写入文件吗?(取消则保留草稿)',
  saveAsTitle:'另存为',saveAsName:'文件名',saveAsFolder:'文件夹',saveAsRebase:'保持资源与链接指向',

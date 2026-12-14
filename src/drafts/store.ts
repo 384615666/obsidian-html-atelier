@@ -32,6 +32,13 @@ const encodeFileName=(filePath:string,deviceId:string):string=>{
  return `${safeDevice}-${hash}.json`;
 };
 
+function isNotFound(error:unknown){
+ if(!error||typeof error!=='object')return false;
+ const {code,name,message}=error as {code?:unknown;name?:unknown;message?:unknown};
+ if(typeof code==='string')return code==='ENOENT';
+ return name==='NotFoundError'||typeof message==='string'&&/^(?:ENOENT|(?:file )?not found|no such file or directory)(?::|$)/i.test(message);
+}
+
 export class DraftStore {
  constructor(private adapter:DraftAdapter,private dir:string,private deviceId:string){}
 
@@ -46,15 +53,38 @@ export class DraftStore {
   }
  }
 
- async saveDraft(record:Omit<DraftRecordV2,'checksum'>):Promise<void> {
+ // 同一路径上的检查、临时写、正式写和删除必须作为整体串行;改名一次占住新旧两条队列,
+ // 防止 A→B→A 时迟到的清理删掉新的 A。失败只传给本次调用者,不阻断后续重试。
+ private tails=new Map<string,Promise<void>>();
+ private async sequence<T>(paths:string[],run:()=>Promise<T>):Promise<T>{
+  const next=Promise.all(paths.map(p=>this.tails.get(p)??Promise.resolve())).then(run);
+  const tail=next.then(()=>{},()=>{});
+  for(const p of paths)this.tails.set(p,tail);
+  try{return await next;}
+  finally{for(const p of paths)if(this.tails.get(p)===tail)this.tails.delete(p);}
+ }
+
+ private change(filePath:string,renamedFrom:string|undefined,update:()=>Promise<void>){
+  const from=renamedFrom!==filePath?renamedFrom:undefined;
+  return this.sequence(from?[filePath,from]:[filePath],async()=>{
+   await update();
+   if(from)await this.removeFiles(from); // 新路径写入失败时保留旧路径的可恢复副本
+  });
+ }
+
+ async saveDraft(record:Omit<DraftRecordV2,'checksum'>,renamedFrom?:string):Promise<void> {
   const sealed=sealDraftRecord(record);
   if(sealed.deviceId!==this.deviceId)throw new Error('草稿 deviceId 与存储命名空间不一致');
+  return this.change(sealed.filePath,renamedFrom,()=>this.writeDraft(sealed));
+ }
+
+ private async writeDraft(sealed:DraftRecordV2):Promise<void>{
   await this.ensureDir();
-  const final=this.fullPath(this.fileName(record.filePath));
+  const name=this.fileName(sealed.filePath);
+  const final=this.fullPath(name);
   const temp=`${final}.tmp`;
   // 旧 revision 防护(audit/drafts 2.6):磁盘上已有更新 revision 时拒绝本次写入。
-  // adapter 无原子 CAS,检查与写入之间存在理论窗口;调用方串行化(防抖队列)兜底。
-  const existing=await this.loadDraft(record.filePath).catch(()=>null);
+  const existing=await this.readNameBest(name,sealed.filePath);
   if(existing&&existing.revision>sealed.revision)
    throw new Error(`草稿写入被拒绝:磁盘上已有更新 revision(${existing.revision} > ${sealed.revision})`);
   const text=JSON.stringify(sealed);
@@ -90,7 +120,7 @@ export class DraftStore {
  }
 
  async loadDraft(filePath:string):Promise<DraftRecordV2|null> {
-  return this.readNameBest(this.fileName(filePath),filePath);
+  return this.sequence([filePath],()=>this.readNameBest(this.fileName(filePath),filePath));
  }
 
  async listDrafts():Promise<DraftListResult> {
@@ -120,12 +150,23 @@ export class DraftStore {
   return {records,broken};
  }
 
- async removeDraft(filePath:string):Promise<void> {
-  if(!this.adapter.remove)return;
+ removeDraft(filePath:string,renamedFrom?:string):Promise<void> {
+  return this.change(filePath,renamedFrom,()=>this.removeFiles(filePath));
+ }
+
+ private async removeFiles(filePath:string):Promise<void> {
   const final=this.fullPath(this.fileName(filePath));
   // 撕裂写留下的 <final>.tmp 也要删:loadDraft 会回退读它,只删正式文件会让
   // 已丢弃的草稿在下次打开时重新出现(A29 关闭即 flush 的语义要求彻底清除)。
-  await this.adapter.remove(final).catch(()=>{});
-  await this.adapter.remove(`${final}.tmp`).catch(()=>{});
+  for(const p of [final,`${final}.tmp`]){
+   if(this.adapter.exists&&!await this.adapter.exists(p))continue;
+   if(!this.adapter.remove)throw new Error('当前适配器无法删除草稿');
+   try{await this.adapter.remove(p);}
+   catch(e){
+    // 探测与删除之间也可能被移除。只有明确的文件不存在才等价于删除成功。
+    if(!isNotFound(e))throw e;
+   }
+   if(await this.adapter.exists?.(p))throw new Error('草稿删除后仍存在');
+  }
  }
 }
