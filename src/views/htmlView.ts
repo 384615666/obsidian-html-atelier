@@ -1,6 +1,7 @@
 import {FileView, Menu, Notice, TFile, WorkspaceLeaf} from 'obsidian';
 type ViewStateResultLike=Parameters<FileView['setState']>[1];
 import {ViewToolbar,ToolbarTarget,ToolbarMode,showMenuAt} from './toolbar';
+import {SourceEditor} from './sourceEditor';
 import {renderSelectionBoxes} from './selectionOverlay';
 import {previewText} from './previewText';
 import {DocumentSession} from '../core/session';
@@ -72,9 +73,10 @@ export class HtmlFileView extends FileView {
  private iframe:HTMLIFrameElement|null=null;
  private iframeWrap:HTMLElement|null=null;
  private sourceHost:HTMLElement|null=null;
- private sourceEditor:import('./sourceEditor').SourceEditor|null=null;
+ private sourceEditor:SourceEditor|null=null;
  private loadToken=0;
  private previewTimer:number|null=null;
+ private sourceBase:string|null=null;
  private lastNavWin:Window|null=null;
  private hovered:string|null=null;
  // 后退/前进正在加载的目标路径。只在"这次加载确实来自该次遍历"时用于对齐索引,
@@ -84,6 +86,7 @@ export class HtmlFileView extends FileView {
  private pendingRestoreRatio:number|null=null;
  // 视图级默认值只应用一次(之后由导航位置/用户操作决定)
  private viewDefaultsApplied=false;
+ private restoredMode:ToolbarMode|undefined;
  callbacks:ViewCallbacks;
 
  constructor(leaf:WorkspaceLeaf,callbacks:ViewCallbacks){
@@ -142,7 +145,7 @@ export class HtmlFileView extends FileView {
   if(!this.targetCache)this.targetCache={
    hasFile:()=>!!this.file,
    title:()=>this.file?.name??'',
-   dirty:()=>!!this.session&&this.session.dirty,
+   dirty:()=>!!this.session&&(this.session.dirty||this.hasPendingSource()),
    canBack:()=>this.callbacks.nav.canBack(this),
    canForward:()=>this.callbacks.nav.canForward(this),
    goBack:()=>this.goBack(),
@@ -150,7 +153,7 @@ export class HtmlFileView extends FileView {
    mode:()=>this.mode,
    setMode:(m:ToolbarMode)=>this.setMode(m),
    refreshPreview:()=>this.renderFrame(true),
-   canSave:()=>!!this.session&&this.session.dirty&&this.session.operation==='idle',
+   canSave:()=>!!this.session&&(this.session.dirty||this.hasPendingSource())&&this.session.operation==='idle'&&this.session.contentState!=='conflict',
    save:()=>{if(this.file&&this.session)void this.callbacks.save(this.file,this.session);},
    widthMenu:(a:HTMLElement)=>this.showWidthMenu(a),
    zoomMenu:(a:HTMLElement)=>this.showZoomMenu(a),
@@ -175,12 +178,23 @@ export class HtmlFileView extends FileView {
  async setState(state:unknown,result:ViewStateResultLike){void result;
   await super.setState(state,result);
   const st=(state??{}) as {mode?:HtmlFileView['mode']; width?:number|'auto'; zoom?:number};
-  if(st.mode)this.mode=st.mode;
+  if(st.mode){
+   if(!this.session)this.restoredMode=st.mode;
+   else this.setMode(st.mode);
+  }
   if(st.width!==undefined)this.width=st.width;
   if(st.zoom!==undefined)this.zoom=st.zoom;
+  this.applyViewport();
  }
 
  async onLoadFile(file:TFile){
+  // 同一视图直接重载时宿主未必先发 onUnloadFile。旧编辑器不能留在
+  // 被 mountMain 移除的 DOM 上,此前的防抖任务也只能属于旧文档。
+  if(this.sourceEditor){
+   this.flushSourceSync(false);
+   this.cancelSourceSync();
+   this.detachSource();
+  }
   const token=++this.loadToken;
   try{
    const s=await this.callbacks.getSession(file);
@@ -196,7 +210,8 @@ export class HtmlFileView extends FileView {
    // editor.defaultMode 此前都没有读取方 —— 审计 round4 缺陷 38)
    if(!this.viewDefaultsApplied){
     this.viewDefaultsApplied=true;
-    this.mode=this.callbacks.settings().editor.defaultMode;
+    this.mode=this.restoredMode??this.callbacks.settings().editor.defaultMode;
+    this.restoredMode=undefined;
     if(this.width==='auto')this.width=pv.defaultWidth;
     if(this.zoom===100)this.zoom=pv.defaultZoom;
    }
@@ -225,13 +240,13 @@ export class HtmlFileView extends FileView {
   // 切文件前先把待写的源码编辑提交给"它自己的会话":此刻 this.session 仍是旧文件的,
   // 编辑器里也还是旧文件的文本。不这样做,防抖窗口内的输入要么被写进新文件(旧缺陷),
   // 要么被直接丢弃(两者的取舍见审计复检 §3.13)。
-  this.flushSourceSync();
+  this.flushSourceSync(false);
   ++this.loadToken;
   this.cancelSourceSync();
   this.detachSource();this.iframe=null;this.visibleFrame=null;this.session=null;this.selected=null;this.callbacks.onSelectChanged(null,null);
  }
  async onClose(){
-  this.captureScroll();this.flushSourceSync();this.cancelSourceSync();this.detachSource();
+  this.captureScroll();this.flushSourceSync(false);this.cancelSourceSync();this.detachSource();
   // drafts.closeBehavior='ask':关闭视图时询问是否写入文件(keep 则只保留草稿)。
   // 两条路径都不丢内容:取消保存时草稿仍在。此前该设置无读取方(审计 round4 缺陷 38)。
   const session=this.session??this.lastSession;
@@ -260,10 +275,10 @@ export class HtmlFileView extends FileView {
 
  // ---- 模式与视口 ----
  setMode(mode:HtmlFileView['mode']){
+  if(!this.flushSourceSync())return;
   this.mode=mode;
   this.applyMode();
   this.applyViewport();
-  if(mode==='source'||mode==='split')this.mountSource();
   // 选中/悬停框只在编辑/分栏绘制:切模式要重画一次,否则从编辑切到预览时上次的
   // 选中框留在预览上(宣传片 08 镜头实测:预览模式下导语还套着实线框)。
   // 悬停一并清掉:切模式时指针在工具栏上,预览里没有被指着的文字;大纲/搜索定位
@@ -281,6 +296,7 @@ export class HtmlFileView extends FileView {
   const showSource=this.mode==='source'||this.mode==='split';
   this.iframeWrap.toggleClass('html-atelier-hidden',!showPreview);
   this.sourceHost.toggleClass('html-atelier-hidden',!showSource);
+  if(showSource)this.mountSource();
   this.iframeWrap.toggleClass('html-atelier-editmode',this.mode==='edit'||this.mode==='split');
   this.contentEl.toggleClass('html-atelier-issplit',this.mode==='split');
   this.updateEmptySlots();
@@ -351,13 +367,9 @@ export class HtmlFileView extends FileView {
 
  openCurrentInBrowser(){
   if(!this.file||!this.session)return;
-  // links.unsavedBrowserAction:草稿未保存时先问(ask),或只打开已保存版本(saved,先落盘)
-  // (此前该设置无读取方 —— 审计 round4 缺陷 38)
-  const act=this.callbacks.settings().links.unsavedBrowserAction;
-  if(this.session.dirty){
-   if(act==='saved')void this.callbacks.save(this.file,this.session);
-   else if(!window.confirm(this.callbacks.t('linksConfirmOpenUnsaved')))return;
-  }
+  // 浏览器读取磁盘文件。saved 是“只打开已保存的版本”,不应隐式写入当前草稿。
+  const ask=this.callbacks.settings().links.unsavedBrowserAction==='ask';
+  if(ask&&(this.session.dirty||this.hasPendingSource())&&!window.confirm(this.callbacks.t('linksConfirmOpenUnsaved')))return;
   void this.callbacks.router.openHtmlInBrowser({kind:'library-html',raw:'',target:this.file.path,query:'',fragment:'',file:this.file});
  }
 
@@ -543,6 +555,7 @@ export class HtmlFileView extends FileView {
  renderCount=0;
  renderFrame(reposition=false){
   if(!this.session||!this.file||!this.iframeWrap)return;
+  this.syncSourceFromSession();
   this.renderCount++;
   // 旧窗口可能已被丢弃(mountMain/empty 之后):只有文档还在时才用它算滚动比例。
   // 必须读可见帧:预加载期间 this.iframe 指向隐藏的空白帧,读它会得到比例 0,
@@ -858,7 +871,7 @@ export class HtmlFileView extends FileView {
 
  // 编辑应用入口(可视化):段文本补丁
  applyTextPatch(patch:TextPatch,origin?:'edit'|'restore'){
-  if(!this.session)return;
+  if(!this.session||!this.flushSourceSync())return;
   try{
    this.session.applyEdit([patch],{origin,kind:'text',groupingKey:this.selected?.segmentId??'text'});
   }catch(e){
@@ -871,6 +884,11 @@ export class HtmlFileView extends FileView {
 
  // silent:调用方(如查找替换)会自行降级并汇总结果,不需要中途弹出失败提示
   applyPatches(patches:TextPatch[],kind:'text'|'attribute'|'image'|'structure'|'source',groupingKey:string|null,origin?:'edit'|'restore',silent=false):boolean{
+  if(!this.flushSourceSync())return false;
+  return this.commitPatches(patches,kind,groupingKey,origin,silent);
+ }
+
+ private commitPatches(patches:TextPatch[],kind:'text'|'attribute'|'image'|'structure'|'source',groupingKey:string|null,origin?:'edit'|'restore',silent=false):boolean{
   if(!this.session)return false;
   try{
    this.session.applyEdit(patches,{origin,kind,groupingKey});
@@ -888,7 +906,6 @@ export class HtmlFileView extends FileView {
  private afterEdit(){
   this.syncTextNodes();
   this.applyChangeHighlights();
-  if(this.sourceEditor&&this.sourceEditor.getDoc()!==this.session!.workingSource)this.sourceEditor.setDoc(this.session!.workingSource);
   this.refreshToolbar();
   if(this.file&&this.session)this.callbacks.onSessionEdited(this.file,this.session);
  }
@@ -943,8 +960,7 @@ export class HtmlFileView extends FileView {
 
  // 行号/软换行变化后重建源码编辑器:CM 扩展在构造时固定,重建比引入 compartment 更稳
  reconfigureSourceEditor(){
-  if(!this.sourceEditor)return;
-  this.flushSourceSync();
+  if(!this.sourceEditor||!this.flushSourceSync())return;
   this.detachSource();
   if(this.mode==='source'||this.mode==='split')this.mountSource();
  }
@@ -953,55 +969,92 @@ export class HtmlFileView extends FileView {
  // 定时器必须绑定"当初那个会话与那次加载":在防抖窗口内切换文件时,旧编辑器的文本
  // 会被提交给新会话,把 A 的内容写进 B(A→B 切换即复现,审计复检 §3.13 BLOCKER)。
  private cancelSourceSync(){
-  if(this.previewTimer===null)return;
-  window.clearTimeout(this.previewTimer);
+  if(this.previewTimer!==null)window.clearTimeout(this.previewTimer);
   this.previewTimer=null;
+  this.sourceBase=null;
  }
 
- // 立即提交待写的源码编辑(不等防抖)。只在会话与编辑器仍属于同一份文档时生效。
- private flushSourceSync(){
-  if(this.previewTimer===null)return;
-  window.clearTimeout(this.previewTimer);
-  this.previewTimer=null;
-  if(!this.session||!this.sourceEditor)return;
-  const doc=this.sourceEditor.getDoc();
-  if(doc===this.session.workingSource)return;
-  this.applyPatches([{start:0,end:this.session.workingSource.length,expected:this.session.workingSource,replacement:doc}],'source','source-editor');
+ hasPendingSource(){return this.sourceBase!==null;}
+
+ // 同一文件的两个编辑器已分叉或原文件丢失:允许单独导出本视图,但不能
+ // 把它当成对最新会话的全量替换。输入法仍在组合时也不能导出。
+ sourceForCopy():string|null{
+  if(!this.session)return null;
+  if(this.sourceEditor&&!this.sourceEditor.isComposing()&&this.hasPendingSource()
+    &&(this.sourceBase!==this.session.workingSource||this.session.contentState==='missing'))
+   return this.sourceEditor.getDoc();
+  return this.flushSourceSync()?this.session.workingSource:null;
+ }
+
+ // 保存、另存、切模式和历史移动都要先经过同一入口。组合中或正在写盘时保留
+ // 待提交标记与编辑器内容,不把拼音/旧快照写入文件,也不允许后续操作覆盖它。
+ flushSourceSync(interactive=true):boolean{
+  const editor=this.sourceEditor,session=this.session;
+  if(!editor||!session)return true;
+  if(editor.isComposing()){
+   if(interactive)new Notice(this.callbacks.t('noticeSourceComposing'));
+   return false;
+  }
+  if(!this.hasPendingSource())return true;
+  if(session.operation!=='idle'){
+   if(interactive)new Notice(this.callbacks.t('noticeSaveBusy'));
+   return false;
+  }
+  const doc=editor.getDoc();
+  if(doc===session.workingSource||doc===this.sourceBase){
+   this.cancelSourceSync();
+   this.syncSourceFromSession();
+   this.refreshToolbar();
+   return true;
+  }
+  // 另一窗口先提交时,旧缓冲不能无条件覆盖新内容。保留整份文本供另存。
+  if(this.sourceBase!==session.workingSource||session.contentState==='missing'){
+   if(interactive||this.previewTimer!==null)new Notice(this.callbacks.t(session.contentState==='missing'?'noticeFileMissing':'noticeSourceDiverged'));
+   return false;
+  }
+  const base=this.sourceBase;
+  this.cancelSourceSync();
+  const ok=this.commitPatches([{start:0,end:base.length,expected:base,replacement:doc}],'source','source-editor');
+  if(!ok)this.sourceBase=base;
+  return ok;
+ }
+
+ syncSourceFromSession(){
+  if(this.sourceEditor&&this.session&&!this.hasPendingSource()&&!this.sourceEditor.isComposing())
+   this.sourceEditor.setDoc(this.session.workingSource);
  }
 
  private scheduleSourceSync(){
-  this.cancelSourceSync();
+  if(!this.session)return;
+  const first=!this.hasPendingSource();
+  if(first)this.sourceBase=this.session.workingSource;
+  if(this.previewTimer!==null)window.clearTimeout(this.previewTimer);
   const ownerSession=this.session;
   const ownerToken=this.loadToken;
   this.previewTimer=window.setTimeout(()=>{
+   if(this.session!==ownerSession||this.loadToken!==ownerToken){this.cancelSourceSync();return;}
+   // 输入法组合未结束或写盘中:在原会话重试,不清空待提交的内容。
+   if(this.sourceEditor?.isComposing()||ownerSession.operation!=='idle'){this.scheduleSourceSync();return;}
+   this.flushSourceSync(false);
    this.previewTimer=null;
-   if(!this.session||!this.sourceEditor)return;
-   // 会话或加载代次已经变了:这次待提交的文本属于上一个文件,直接丢弃
-   if(this.session!==ownerSession||this.loadToken!==ownerToken)return;
-   // 输入法组合中:doc 里是拼音,提交等于把它写进文档。重新排一次防抖,
-   // 等组合结束(compositionend)后再提交,用户确认的文字一个字都不会少。
-   if(this.sourceEditor.isComposing()){this.scheduleSourceSync();return;}
-   const doc=this.sourceEditor.getDoc();
-   if(doc===this.session.workingSource)return;
-   this.applyPatches([{start:0,end:this.session.workingSource.length,expected:this.session.workingSource,replacement:doc}],'source','source-editor');
   },this.callbacks.settings().source.previewDelayMs);
+  if(first)this.refreshToolbar();
  }
 
  private mountSource(){
-  if(!this.sourceHost)return;
-  if(!this.sourceEditor){
-   void import('./sourceEditor').then(({SourceEditor})=>{
-    if(!this.sourceHost)return;
-    this.sourceHost.empty();
-    this.sourceEditor=new SourceEditor({
-     parent:this.sourceHost,
-     lineNumbers:this.callbacks.settings().source.lineNumbers,
-     lineWrapping:this.callbacks.settings().source.lineWrapping,
-     doc:this.session?.workingSource??'',
-     onDocChanged:()=>this.scheduleSourceSync(),
-    });
-   });
-  }else this.sourceEditor.setDoc(this.session?.workingSource??'');
+  if(!this.sourceHost||!this.session)return;
+  if(this.sourceEditor){this.syncSourceFromSession();return;}
+  // CM 模块只在 SourceEditor 构造时由宿主加载。同步挂载避免多个尚未完成
+  // 的 import 在快速切换模式/文件时重复创建编辑器、覆盖刚输入的内容。
+  this.sourceHost.empty();
+  this.sourceEditor=new SourceEditor({
+   parent:this.sourceHost,
+   lineNumbers:this.callbacks.settings().source.lineNumbers,
+   lineWrapping:this.callbacks.settings().source.lineWrapping,
+   doc:this.session.workingSource,
+   onDocChanged:()=>this.scheduleSourceSync(),
+   onCompositionStart:()=>this.flushSourceSync(false),
+  });
  }
 
  private detachSource(){
@@ -1033,8 +1086,7 @@ export class HtmlFileView extends FileView {
 
  locateInSource(offset:number){
   if(!(this.mode==='source'||this.mode==='split'))this.setMode('split');
-  const tryReveal=()=>{if(this.sourceEditor)this.sourceEditor.revealOffset(offset);else window.setTimeout(tryReveal,120);};
-  tryReveal();
+  this.sourceEditor?.revealOffset(offset);
  }
 
  // 无文字锚点(图片/图标链接)的预览侧定位:在预览文档里找同目标第 index 次出现,

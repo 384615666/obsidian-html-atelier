@@ -112,6 +112,7 @@ export default class HtmlAtelier extends Plugin {
  onunload(){
   this.unloading=true;
   if(this.linksTimer!==null){window.clearTimeout(this.linksTimer);this.linksTimer=null;}
+  for(const view of this.htmlViews())view.flushSourceSync(false);
   // 尽最大努力提交(设计 §11.3):不等待写盘,退出流程不因我们变慢
   for(const session of this.sessions.values())if(session.dirty)void this.drafts.flush(session);
  }
@@ -120,7 +121,11 @@ export default class HtmlAtelier extends Plugin {
   return {
    getSession:(file:TFile)=>this.getSession(file),
    save:(file:TFile,session:DocumentSession)=>this.saveFile(file,session),
-   onSessionEdited:(_file:TFile,session:DocumentSession)=>{this.drafts.scheduleSave(session);this.refreshPanels();},
+   onSessionEdited:(_file:TFile,session:DocumentSession)=>{
+    for(const v of this.htmlViews())if(v.session===session)v.syncSourceFromSession();
+    this.drafts.scheduleSave(session);
+    this.refreshPanels();
+   },
    onSelectChanged:(sel:SelectionInfo|null)=>{
     (window as unknown as {htmlAtelierSelection?:SelectionInfo|null}).htmlAtelierSelection=sel;
     this.refreshPanels(true);
@@ -148,7 +153,7 @@ export default class HtmlAtelier extends Plugin {
    getActiveSession:()=>{
     const view=this.activeHtmlView();
     if(!view?.session||!view.file)return null;
-    return {session:view.session,filePath:view.file.path};
+    return {session:view.session,filePath:view.file.path,pendingSource:view.hasPendingSource()};
    },
    activeFilePath:()=>this.activeHtmlView()?.file?.path??null,
    applyTextPatch:(patch:TextPatch,origin?:'edit'|'restore')=>this.activeHtmlView()?.applyTextPatch(patch,origin),
@@ -169,8 +174,8 @@ export default class HtmlAtelier extends Plugin {
     return this.activeHtmlView()?.locateLogical(containerIndex,lStart,lEnd)??false;
    },
    saveActive:()=>{const v=this.activeHtmlView();if(v?.file&&v.session)void this.saveFile(v.file,v.session);},
-   undo:()=>{const v=this.activeHtmlView();if(!v?.session)return;try{v.session.undo();this.afterHistoryMove(v,v.session);}catch(e){new Notice(e instanceof Error?e.message:String(e));}},
-   redo:()=>{const v=this.activeHtmlView();if(!v?.session)return;try{v.session.redo();this.afterHistoryMove(v,v.session);}catch(e){new Notice(e instanceof Error?e.message:String(e));}},
+   undo:()=>this.moveHistory('undo'),
+   redo:()=>this.moveHistory('redo'),
    openFileByPath:(path:string)=>{void this.app.workspace.openLinkText(path,'',false);},
    pickLibraryFile:async(filter:(f:{path:string; extension:string})=>boolean)=>{
     return new Promise<string|null>(resolve=>{
@@ -244,7 +249,12 @@ export default class HtmlAtelier extends Plugin {
  private activeHtmlView():HtmlFileView|null{
   const view=this.app.workspace.getActiveViewOfType(HtmlFileView);
   if(view)return view;
-  return this.htmlViews().find(v=>v.session!==null)??null;
+  // 点击侧栏后,真正的文档由宿主保留。不能取第一个后台标签,否则在 B 的
+  // 侧栏里点击保存/撤销可能修改 A。相同文件多开时优先最近激活的视图。
+  const file=this.app.workspace.getActiveFile();
+  if(!file)return null;
+  const matches=this.htmlViews().filter(v=>v.file?.path===file.path&&v.session?.filePath===file.path);
+  return this.active&&matches.includes(this.active)?this.active:matches[0]??null;
  }
 
  // ---- 会话与保存(§12.4/F26) ----
@@ -277,7 +287,8 @@ export default class HtmlAtelier extends Plugin {
 
  async saveFile(file:TFile,session:DocumentSession,quiet=false):Promise<boolean>{
   const view=this.activeHtmlView();
-  view?.saveFocus();
+  for(const v of this.htmlViews())if(v.session===session&&!v.flushSourceSync())return false;
+  if(view?.session===session)view.saveFocus();
   const io={process:async(decide:(current:string)=>string|null)=>{
    let result:'written'|'conflict'='conflict';
    await this.app.vault.process(file,current=>{
@@ -296,7 +307,7 @@ export default class HtmlAtelier extends Plugin {
    // 先 empty 再等 srcdoc 异步构建,中间露出一帧空白(screencast 实测 40ms 处整帧白)。
    // 真正需要重绘的场景(外部修改、冲突合并、手动刷新)由各自路径调用 renderFrame。
    for(const v of this.htmlViews())if(v.session===session)v.applyChangeHighlights();
-   view?.restoreFocusAfterSave();
+   if(view?.session===session)view.restoreFocusAfterSave();
    await this.drainQueuedExternal(file,session);
    this.refreshPanels();
    return true;
@@ -323,12 +334,32 @@ export default class HtmlAtelier extends Plugin {
   if(disk!==null)session.externalChange(disk);
  }
 
+ // 命令检查阶段只读取状态。真正撤销前先提交本轮输入,即使它是第一笔编辑。
+ private moveHistory(direction:'undo'|'redo',checking=false):boolean{
+  const view=this.activeHtmlView(),session=view?.session;
+  if(!view||!session)return false;
+  const pending=view.hasPendingSource();
+  const canMove=direction==='undo'?pending||session.controller.undoDepth>0:!pending&&session.controller.redoDepth>0;
+  if(!canMove)return false;
+  if(checking)return true;
+  if(!view.flushSourceSync())return false;
+  try{
+   session[direction]();
+   this.afterHistoryMove(session);
+  }catch(e){new Notice(e instanceof Error?e.message:String(e));}
+  return true;
+ }
+
  // 撤销/重做后的草稿同步(2026-09-30 复查):此前撤销/重做不碰草稿层,撤销回已保存
  // 内容后磁盘残留撤销前的旧草稿(onunload 只 flush 脏会话,删不掉它),重启后被
  // recover 当成未保存修改复活。现在按普通编辑处理:变干净 → 立即删草稿回 idle;
  // 仍有未保存修改 → 重新排队备份。
- private afterHistoryMove(v:HtmlFileView,session:DocumentSession){
-  v.syncTextNodes();
+ private afterHistoryMove(session:DocumentSession){
+  for(const v of this.htmlViews())if(v.session===session){
+   v.syncSourceFromSession();
+   v.syncTextNodes();
+   v.applyChangeHighlights();
+  }
   if(!session.dirty&&session.contentState!=='conflict')void this.drafts.clearDraft(session.filePath,session);
   else this.drafts.scheduleSave(session);
   this.refreshPanels();
@@ -534,6 +565,8 @@ export default class HtmlAtelier extends Plugin {
   this.registerEvent(this.app.workspace.on('active-leaf-change',leaf=>{
    const view=leaf?.view instanceof HtmlFileView?leaf.view:null;
    if(view){
+    // 同一文件多开时,切换到另一个编辑器之前同步已确认的输入。
+    if(this.active&&this.active!==view&&this.active.session===view.session)this.active.flushSourceSync(false);
     this.active=view;
     if(this.panelNeeded()&&!this.sidebar.isSuppressed())void this.showPanel(false);
     this.refreshPanels();
@@ -656,8 +689,8 @@ export default class HtmlAtelier extends Plugin {
   cmd('zoom-reset','恢复 100% 缩放',c=>{const v=needView();if(!v)return false;if(!c){v.zoom=100;v.applyViewport();}return true;});
   cmd('nav-back','后退',c=>{const v=needView();if(!v||!this.nav.canBack(v))return false;if(!c)v.goBack();return true;});
   cmd('nav-forward','前进',c=>{const v=needView();if(!v||!this.nav.canForward(v))return false;if(!c)v.goForward();return true;});
-  cmd('undo','撤销',c=>{const x=needSession();if(!x||x.s.controller.undoDepth===0)return false;if(!c){try{x.s.undo();this.afterHistoryMove(x.v,x.s);}catch(e){new Notice(e instanceof Error?e.message:String(e));}}return true;});
-  cmd('redo','重做',c=>{const x=needSession();if(!x||x.s.controller.redoDepth===0)return false;if(!c){try{x.s.redo();this.afterHistoryMove(x.v,x.s);}catch(e){new Notice(e instanceof Error?e.message:String(e));}}return true;});
+  cmd('undo','撤销',c=>this.moveHistory('undo',c));
+  cmd('redo','重做',c=>this.moveHistory('redo',c));
   this.addCommand({id:'draft-manager',name:'打开草稿管理',callback:()=>{new DraftManagerModal(this.t,this.drafts,path=>{void this.app.workspace.openLinkText(path,'',false);},this.app,()=>this.settings).open();}});
   cmd('conflict-manager','打开冲突处理',c=>{const x=needSession();if(!x||x.s.contentState!=='conflict')return false;if(!c)this.openConflict();return true;});
   cmd('copy-page-link','复制当前 HTML 页面链接',c=>{const x=needSession();if(!x)return false;if(!c)this.commandCopyPageLink();return true;});
@@ -698,14 +731,16 @@ export default class HtmlAtelier extends Plugin {
  private openSaveAs(){
   const v=this.activeHtmlView();
   if(!v?.file||!v.session)return;
-  new SaveAsModal(this.t,v.file,v.session.workingSource,()=>this.settings,this.saveAs,created=>{
+  const source=v.sourceForCopy();
+  if(source===null)return;
+  new SaveAsModal(this.t,v.file,source,()=>this.settings,this.saveAs,created=>{
    void this.app.workspace.openLinkText(created.path,'',false);
   },this.app).open();
  }
 
  private openConflict(){
   const v=this.activeHtmlView();
-  if(!v?.file||!v.session||v.session.contentState!=='conflict')return;
+  if(!v?.file||!v.session||v.session.contentState!=='conflict'||!v.flushSourceSync())return;
   new ConflictModal(this.t,v.file,v.session,this.merge,()=>{v.renderFrame(true);this.refreshPanels();},
    ()=>this.commitMerged(v),()=>this.adoptDiskFor(v),this.app).open();
  }

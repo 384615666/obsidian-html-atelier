@@ -4,7 +4,7 @@ import {EditorView as CMEditorView} from '@codemirror/view';
 // 行号、软换行;变更经回调进入统一事务历史。查找替换走 RegExpSearchAdapter(Worker)。
 // 宿主 CM 模块无编译期类型包:require 后以最小接口描述使用。
 
-interface CMUpdate {docChanged:boolean; state:{doc:{toString():string}}; selection?:{main:{from:number; to:number}}}
+interface CMUpdate {docChanged:boolean; selection?:{main:{from:number; to:number}}}
 interface CMViewModule {
  EditorView:new(cfg:{state:unknown; parent:HTMLElement})=>CMEditorView;
  lineNumbers?:()=>unknown;
@@ -16,7 +16,8 @@ export interface SourceEditorOptions {
  lineNumbers:boolean;
  lineWrapping:boolean;
  doc:string;
- onDocChanged:(newDoc:string)=>void;
+ onDocChanged:()=>void;
+ onCompositionStart?:()=>void;
  onSelectionChanged?:((from:number,to:number)=>void)|null;
 }
 
@@ -36,7 +37,8 @@ export class SourceEditor {
   if(this.opts.lineNumbers&&viewMod.lineNumbers)extensions.push(viewMod.lineNumbers());
   if(this.opts.lineWrapping&&viewMod.EditorView.lineWrapping)extensions.push(viewMod.EditorView.lineWrapping);
   if(viewMod.EditorView.updateListener)extensions.push(viewMod.EditorView.updateListener.of((u:CMUpdate)=>{
-   if(u.docChanged)this.opts.onDocChanged(u.state.doc.toString());
+   if(this.syncing)return;
+   if(u.docChanged)this.opts.onDocChanged();
    else if(u.selection&&this.opts.onSelectionChanged)this.opts.onSelectionChanged(u.selection.main.from,u.selection.main.to);
   }));
   const EV=viewMod.EditorView;
@@ -45,12 +47,17 @@ export class SourceEditor {
   // 会话/草稿/预览,所以对外暴露组合状态,由调用方推迟提交(F19 的防抖回写)。
   const dom=this.view.contentDOM;
   if(dom){
-   dom.addEventListener('compositionstart',()=>{this.composing=true;});
+   // 捕获阶段先提交上一轮已确认的输入,不把它与本轮尚未选定的候选词混在一起。
+   dom.addEventListener('compositionstart',()=>{
+    this.opts.onCompositionStart?.();
+    this.composing=true;
+   },true);
    dom.addEventListener('compositionend',()=>{this.composing=false;});
   }
  }
 
  private composing=false;
+ private syncing=false;
  // 正在输入法组合中(或编辑器自报组合中)
  isComposing():boolean{return this.composing||this.view?.composing===true;}
 
@@ -58,7 +65,10 @@ export class SourceEditor {
   if(!this.view)return;
   const cur=this.view.state.doc.toString();
   if(cur===doc)return;
-  this.view.dispatch({changes:{from:0,to:cur.length,insert:doc}});
+  // 历史移动、可视化修改等是会话向编辑器的单向同步,不能再产生一轮源码输入。
+  this.syncing=true;
+  try{this.view.dispatch({changes:{from:0,to:cur.length,insert:doc}});}
+  finally{this.syncing=false;}
  }
 
  getDoc():string{return this.view?.state.doc.toString()??'';}

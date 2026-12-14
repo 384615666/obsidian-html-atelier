@@ -131,6 +131,8 @@ export const zhCN2={
  noticeNoAnchor:'当前没有选中锚点,未复制任何内容。',
  noticeMergeNotSaved:'合并结果已应用到草稿但未能写入磁盘;草稿已备份,可稍后重试。',
  noticeMergeBusy:'正在保存,请稍后再应用合并。',
+ noticeSourceDiverged:'另一个视图修改了此文件。请用“另存为”保留当前源码编辑器中的内容。',
+ noticeSourceComposing:'请先在源码编辑器中完成输入法选词，再试一次。',
  noticeSaveBusy:'正在保存或合并,请稍后再试。',
  conflictDiskMissing:'原文件已丢失,无法采用磁盘版本;草稿已保留,可稍后另存恢复。',
  noticePatchRejected:'修改未应用:与相邻修改冲突,请分开处理。',

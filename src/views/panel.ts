@@ -40,7 +40,7 @@ export interface PanelCallbacks {
  t:Translator;
  // 工具栏的作用对象:当前活动的 HTML 文件视图(没有时返回全禁用的空目标)
  toolbarTarget:()=>ToolbarTarget;
- getActiveSession():{session:DocumentSession; filePath:string}|null;
+ getActiveSession():{session:DocumentSession; filePath:string; pendingSource:boolean}|null;
  activeFilePath():string|null;
  applyTextPatch(patch:import('../core/patch').TextPatch,origin?:'edit'|'restore'):void;
  applyPatches(patches:import('../core/patch').TextPatch[],kind:'text'|'attribute'|'image'|'structure'|'source',groupingKey:string|null,origin?:'edit'|'restore',silent?:boolean):boolean;
@@ -196,7 +196,15 @@ export class HtmlPanelView extends ItemView {
   this.refreshToolbar();
  }
 
- refreshToolbar(){this.toolbar?.refresh();}
+ // 首次源码输入便更新操作按钮,不等防抖,也不必重绘面板内容。
+ refreshToolbar(active=this.callbacks.getActiveSession()){
+  this.toolbar?.refresh();
+  if(!this.saveBtn)return;
+  const s=active?.session,pending=active?.pendingSource;
+  this.undoBtn.disabled=!s||(!pending&&s.controller.undoDepth===0)||s.operation!=='idle';
+  this.redoBtn.disabled=!s||!!pending||s.controller.redoDepth===0||s.operation!=='idle';
+  this.saveBtn.disabled=!s||(!s.dirty&&!pending)||s.operation!=='idle'||s.contentState==='conflict';
+ }
 
  // 语言热切:面板静态文案此前只在 onOpen 求值一次,切换语言后标签页与占位符
  // 会留在旧语言(工具栏更明显——它是现在唯一的模式入口)。
@@ -272,8 +280,8 @@ export class HtmlPanelView extends ItemView {
   const details=this.content.querySelector<HTMLDetailsElement>('.html-atelier-textlistdetails:not([data-ha-section])');
   if(details&&this.outlineOwner)this.outlineState(this.outlineOwner).open=details.open;
   // 工具栏状态不随 revision 变化,必须放在下面的"内容未变就不重绘"早退之前
-  this.refreshToolbar();
   const active=this.callbacks.getActiveSession();
+  this.refreshToolbar(active);
   const t=this.callbacks.t;
   const file=this.callbacks.activeFilePath();
   const parts=file?.split('/')??[];
@@ -282,9 +290,6 @@ export class HtmlPanelView extends ItemView {
   this.fileLabel.toggleClass('html-atelier-fileempty',!file);
   this.fileLabel.title=file??t('panelNoActiveHtml');
   const s=active?.session??null;
-  this.undoBtn.disabled=!s||s.controller.undoDepth===0||s.operation!=='idle';
-  this.redoBtn.disabled=!s||s.controller.redoDepth===0||s.operation!=='idle';
-  this.saveBtn.disabled=!s||!s.dirty||s.operation!=='idle'||s.contentState==='conflict';
   this.saveBtn.setText(t('tbSave'));
   // 状态栏:文件状态 + 草稿状态(§4.2)
   let fileStatus:string;

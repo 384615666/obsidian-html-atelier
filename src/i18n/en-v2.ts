@@ -71,6 +71,8 @@ export const enV2:Partial<Record<TranslationKey,string>>={
  noticeNoAnchor:'No anchor is selected, so nothing was copied.',
  noticeMergeNotSaved:'The merge was applied to the draft but not written to disk; the draft is backed up, retry later.',
  noticeMergeBusy:'A save is in progress; apply the merge again in a moment.',
+ noticeSourceDiverged:'Another view edited this file. Use Save as to keep the text in this source editor.',
+ noticeSourceComposing:'Finish composing text in the source editor, then try again.',
  noticeSaveBusy:'A save or merge is in progress; try again in a moment.',
  conflictDiskMissing:'The original file is gone, so the disk version cannot be used; your draft is kept and can be restored with Save as.',
  noticePatchRejected:'Edit not applied: it conflicts with an adjacent edit. Please apply them separately.',
