@@ -59,6 +59,7 @@ export const enV2:Partial<Record<TranslationKey,string>>={
  draftManagerTitle:'Draft manager',draftManagerEmpty:'No drafts.',
  draftManagerOpen:'Open original',draftManagerDiscard:'Discard selected drafts',draftManagerSearch:'Search drafts…',
  draftManagerStatusConflict:'Conflict',draftManagerStatusMissing:'Original missing',draftManagerStatusNormal:'Normal',
+ draftManagerOtherDevice:'Other device (read-only)',draftManagerCopy:'Backup copy (read-only)',
  draftManagerConfirmDiscard:'Discard {n} selected drafts? Original files are not touched.',
  draftManagerDiscardResult:'Drafts discarded: {ok}. Failed: {failed}.',
  draftManagerStorageWarning:'Drafts total about {total}MiB, over the {limit}MiB warning threshold; consider deleting drafts you no longer need.',

@@ -252,3 +252,54 @@ test('草稿管理器显示实际丢弃/失败数量,未删除的记录仍然可
  assert.equal(notices.pop(),createTranslator('en')('draftManagerDiscardResult',{ok:0,failed:1}));
  assert.equal(w.document.querySelectorAll(selector).length,1);
 });
+
+test('草稿管理器:同一路径的其他设备草稿只读,打开和丢弃仅作用于本机',async t=>{
+ const {w,plugin,vault,adapter,file,session,drafts,store,disk}=await host(t);
+ const other=new DraftStore(adapter,'.obsidian/plugins/html-atelier/drafts','other');
+ await other.saveDraft({schemaVersion:2,deviceId:'other',filePath:file.path,baseSource:base,
+  baseHash:fingerprint(base),workingSource:'A'+base,revision:1,updatedAt:1});
+ edit(session,'B');
+ await drafts.flush(session);
+ plugin.sessions.clear();
+ Object.assign(vault,{getAbstractFileByPath:()=>file,cachedRead:vault.read});
+ const opened:string[]=[],confirmed:string[]=[];
+ plugin.app.workspace.openLinkText=async path=>{
+  assert.equal(path,file.path);
+  opened.push((await plugin.getSession(file)).workingSource);
+ };
+ w.confirm=message=>{confirmed.push(String(message));return true;};
+ const tick=()=>new Promise<void>(r=>setImmediate(r));
+ const commands=(plugin as unknown as {commands:{id:string;callback:()=>void}[]}).commands;
+ const show=async()=>{
+  commands.find(c=>c.id==='draft-manager')!.callback();
+  await tick();
+  const rows=[...w.document.querySelectorAll('.html-atelier-draftrow')];
+  assert.equal(rows.length,2);
+  // 按内存 adapter 的插入顺序:其他设备先写,本机后写。两者路径、长度都一样。
+  const controls=rows.map(row=>({check:row.querySelector('input')!,open:row.querySelector('button')!}));
+  return {foreign:controls[0],local:controls[1],discard:w.document.querySelector<HTMLButtonElement>('.html-atelier-btnrow button')!};
+ };
+ const {foreign,local,discard}=await show();
+ assert.ok(foreign.open.disabled&&foreign.check.disabled);
+ assert.ok(!local.open.disabled&&!local.check.disabled);
+ assert.match(w.document.querySelector('.html-atelier-draftrow')!.textContent!,/other device.*read.only/i);
+ foreign.open.dispatchEvent(new w.MouseEvent('click'));
+ foreign.check.checked=true; // 即使禁用项被程序勾选,也不能进入待删除的路径列表
+ discard.click();
+ await tick();
+ assert.deepEqual(opened,[]);
+ assert.deepEqual(confirmed,[]);
+ assert.equal((await store.loadDraft(file.path))?.workingSource,'B'+base);
+ assert.equal((await other.loadDraft(file.path))?.workingSource,'A'+base);
+ local.open.click();
+ await tick();
+ assert.deepEqual(opened,['B'+base]);
+ const again=await show();
+ again.foreign.check.checked=again.local.check.checked=true;
+ again.discard.click();
+ await tick();
+ assert.deepEqual(confirmed,[createTranslator('en')('draftManagerConfirmDiscard',{n:1})]);
+ assert.equal(await store.loadDraft(file.path),null);
+ assert.equal((await other.loadDraft(file.path))?.workingSource,'A'+base);
+ assert.equal(disk.writes,0);
+});

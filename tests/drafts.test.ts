@@ -224,3 +224,20 @@ test('报告5 N1 回归:正式文件与 .tmp 并存时必须取 revision 较新�
  a.files.set(`${finalPath}.tmp`,JSON.stringify(other));
  assert.equal((await s.loadDraft('pages/a.html'))?.revision,3);
 });
+
+test('草稿身份:本机仅存的 .tmp 可操作,同设备改名副本与错放的异机记录不可冒充本机',async()=>{
+ const a=memAdapter(),store=new DraftStore(a,'drafts',RECORD.deviceId);
+ await store.saveDraft(RECORD);
+ const final=[...a.files.keys()].find(k=>k.endsWith('.json'))!;
+ const text=a.files.get(final)!;
+ a.files.delete(final);
+ a.files.set(final+'.tmp',text);
+ a.files.set('drafts/backup.json',text);
+ const {records}=await store.listDrafts();
+ assert.deepEqual(records.map(r=>r.origin),['local','copy']);
+ assert.equal((await store.loadDraft(RECORD.filePath))?.workingSource,RECORD.workingSource);
+ a.files.set(final,JSON.stringify(sealDraftRecord({...RECORD,deviceId:'other',revision:99})));
+ assert.equal((await store.loadDraft(RECORD.filePath))?.deviceId,RECORD.deviceId);
+ a.files.delete(final+'.tmp');
+ assert.equal(await store.loadDraft(RECORD.filePath),null);
+});

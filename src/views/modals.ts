@@ -183,9 +183,8 @@ export class DraftManagerModal extends Modal {
   const buttons=contentEl.createDiv({cls:'html-atelier-btnrow'});
   const discard=buttons.createEl('button',{attr:{type:'button'},text:this.t('draftManagerDiscard')});
   discard.addEventListener('click',()=>{void (async()=>{
-   const selected=[...contentEl.querySelectorAll('.html-atelier-row input[type=checkbox]:checked')]
-    .map(el=>(el.closest('.html-atelier-row') as HTMLElement).dataset.path!)
-    .filter(Boolean);
+   const selected=[...this.listEl.querySelectorAll<HTMLInputElement>('input[type=checkbox]:enabled:checked')]
+    .map(el=>el.value).filter(Boolean);
    if(!selected.length)return;
    if(!window.confirm(this.t('draftManagerConfirmDiscard',{n:String(selected.length)})))return;
    const {ok,failed}=await this.drafts.discardMany(selected);
@@ -204,21 +203,27 @@ export class DraftManagerModal extends Modal {
   this.renderStorageWarning(records);
   const shown=records.filter(r=>r.filePath.toLowerCase().includes(this.filter));
   if(!shown.length){this.listEl.createDiv({cls:'html-atelier-panelnote',text:t('draftManagerEmpty')});return;}
-  for(const {filePath,record} of shown){
-   const exists=!!this.app.vault.getAbstractFileByPath(filePath);
-   const diskSame=exists?await this.app.vault.cachedRead(this.app.vault.getAbstractFileByPath(filePath) as TFile).catch(()=>null):null;
-   const conflict=diskSame!==null&&diskSame!==record.baseSource;
-   const missing=!exists;
+  for(const {filePath,record,origin} of shown){
+   const local=origin==='local';
+   const file=local?this.app.vault.getAbstractFileByPath(filePath):null;
+   const canOpen=file instanceof TFile;
+   let status:string;
+   if(origin==='other-device')status=t('draftManagerOtherDevice');
+   else if(origin==='copy')status=t('draftManagerCopy');
+   else if(!canOpen)status=t('draftManagerStatusMissing');
+   else{
+    const disk=await this.app.vault.cachedRead(file).catch(()=>null);
+    status=disk!==null&&disk!==record.baseSource?t('draftManagerStatusConflict'):t('draftManagerStatusNormal');
+   }
    const row=this.listEl.createDiv({cls:'html-atelier-row html-atelier-draftrow'});
-   row.dataset.path=filePath;
-   const check=row.createEl('input',{attr:{type:'checkbox','aria-label':filePath}});
-   void check;
+   const check=row.createEl('input',{attr:{type:'checkbox','aria-label':local?filePath:`${filePath} · ${status}`}});
+   check.disabled=!local;
+   check.value=local?filePath:'';
    row.createSpan({text:`${filePath} · ${record.workingSource.length}B`});
-   row.createSpan({cls:'html-atelier-badge',
-    text:missing?t('draftManagerStatusMissing'):conflict?t('draftManagerStatusConflict'):t('draftManagerStatusNormal')});
+   row.createSpan({cls:'html-atelier-badge',text:status});
    const open=row.createEl('button',{attr:{type:'button'},text:t('draftManagerOpen')});
-   open.disabled=missing;
-   open.addEventListener('click',()=>{this.onOpenFile(filePath);this.close();});
+   open.disabled=!canOpen;
+   if(canOpen)open.addEventListener('click',()=>{this.onOpenFile(filePath);this.close();});
   }
  }
 

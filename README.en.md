@@ -145,7 +145,7 @@ Embeds read the **saved file**, not the unsaved draft; use the embed's refresh b
 
 ### Drafts & conflicts
 
-- Draft backup is on by default and stored per device under `.obsidian/plugins/html-atelier/drafts/`; drafts are restored when the file is reopened, including after a restart.
+- Draft backup is on by default and stored per device under `.obsidian/plugins/html-atelier/drafts/`. Reopening a file, including after a restart, restores only this device’s draft. Draft manager lists other devices’ drafts and renamed backup copies as read-only; you cannot open or discard them there.
 - When the content on disk differs from the last saved base, a conflict is reported: three-way merge (my draft / disk version / common base), use the disk version, or save the draft as a separate file.
 - **More → Draft manager…** lets you search drafts, open the original or discard drafts; **Save as** can rewrite local relative references without copying assets.
 

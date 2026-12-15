@@ -18,7 +18,7 @@ export interface DraftAdapter {
  list?:(path:string)=>Promise<string[]|{files:string[]; folders:string[]}>;
 }
 
-export interface DraftEntryMeta {filePath:string; record:DraftRecordV2}
+export interface DraftEntryMeta {filePath:string; record:DraftRecordV2; origin:'local'|'other-device'|'copy'}
 export type DraftListResult={records:DraftEntryMeta[]; broken:string[]}
 
 // 文件名只允许文件系统安全字符。fingerprint 的输出形如 "<8位hex><8位hex>:<长度>",
@@ -110,9 +110,9 @@ export class DraftStore {
    try{
     const r=verifyDraftRecord(JSON.parse(await this.adapter.read(p)));
     if(!r)continue;
-    // 身份校验:记录内的完整路径必须与请求一致(检测哈希碰撞)。必须在这里过滤,
+    // 按路径恢复时,记录的设备和完整路径必须与请求一致。必须在这里过滤,
     // 否则一份"别人的"记录会在 .tmp 里遮蔽本路径的完好正式文件。
-    if(expectedFilePath!==undefined&&r.filePath!==expectedFilePath)continue;
+    if(expectedFilePath!==undefined&&(r.deviceId!==this.deviceId||r.filePath!==expectedFilePath))continue;
     if(!best||r.revision>best.revision)best=r;
    }catch{/* 单份缺失或损坏:另一份可用即可(audit/drafts 2.1/2.2) */}
   }
@@ -144,8 +144,10 @@ export class DraftStore {
   }
   for(const base of bases){
    const record=await this.readNameBest(base);
-   if(record)records.push({filePath:record.filePath,record});
-   else broken.push(base);
+   if(!record){broken.push(base);continue;}
+   // 打开和丢弃只按路径定位本机草稿。同步来的异机记录或改名副本可以列出,但不能代替本机原件。
+   const origin=record.deviceId!==this.deviceId?'other-device':base===this.fileName(record.filePath)?'local':'copy';
+   records.push({filePath:record.filePath,record,origin});
   }
   return {records,broken};
  }
