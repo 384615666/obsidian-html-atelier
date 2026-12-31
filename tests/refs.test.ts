@@ -122,6 +122,40 @@ test('F17 依赖图:大写 .CSS 与含逗号的 srcset(BUG 16/27)',async()=>{
  assert.deepEqual(pageReferences(new SourceIndex('<img src="/assets/x.png">'),'demo'),['assets/x.png']);
 });
 
+test('F17 批量依赖:空批次、直接引用命中均无需读 CSS',async()=>{
+ const page='<link href="a.css"><img src="pic.png?v=1">';
+ const read=async()=>assert.fail('不应读取 CSS');
+ assert.equal(await isPageDependency(new Set<string>(),page,'demo/p.html',read),false);
+ assert.equal(await isPageDependency(new Set(['unused.png','demo/pic.png']),page,'demo/p.html',read),true);
+});
+
+test('F17 批量依赖:多路径只遍历一次样式表,支持嵌套、循环和缺失文件',async()=>{
+ const page='<link href="css/A.CSS"><link href="css/missing.css">';
+ const disk=new Map([
+  ['demo/css/A.CSS','@import "b.css"; @import "b.css";'],
+  ['demo/css/b.css','@import "A.CSS"; p{background:url(../pic.png?v=2)}'],
+ ]);
+ for(const hit of [false,true]){
+  const changes=new Set(['unrelated.css','other.png','demo/unused.png']);
+  if(hit)changes.add('demo/pic.png');
+  const reads:string[]=[];
+  const read=async(p:string)=>{reads.push(p);return disk.get(p)??null;};
+  assert.equal(await isPageDependency(changes,page,'demo/p.html',read),hit);
+  assert.deepEqual(reads,['demo/css/A.CSS','demo/css/missing.css','demo/css/b.css']);
+ }
+});
+
+test('F17 批量依赖:仍检查深度 5 的引用,不再读第 6 层 CSS',async()=>{
+ const page='<link href="0.css">';
+ const read=async(p:string)=>{
+  const n=parseInt(p,10);
+  assert.ok(n<=5);
+  return `@import "${n+1}.css"; body{background:url(${n}.png)}`;
+ };
+ assert.equal(await isPageDependency(new Set(['other.png','5.png']),page,'p.html',read),true);
+ assert.equal(await isPageDependency(new Set(['other.png','6.png']),page,'p.html',read),false);
+});
+
 test('F17 CSS url()/@import 大小写不敏感(BUG 22)',()=>{
  assert.deepEqual(cssUrls('body{background:url(bg.png)}'),['bg.png']);
  assert.deepEqual(cssUrls('body{background:URL(bg.png)}'),['bg.png']);
@@ -184,4 +218,18 @@ test('A17 正则:恰好用满上限不算截断(BUG 30)',()=>{
  // 零长匹配的边界同样要探测:abc 上 x* 有 4 个命中(0/1/2/3)
  assert.equal(runRegexpSearch('abc','x*','g',4,10000).truncated,false);
  assert.equal(runRegexpSearch('abc','x*','g',3,10000).truncated,true);
+});
+
+test('F17 批量命中与逐路径判定一致,覆盖直接、间接、缺失与非资源路径的组合',async()=>{
+ const page='<link href="base.css"><img srcset="img.png 1x, img2.png 2x"><a href="other.html">Link</a>';
+ const css=new Map([['docs/base.css','@import "sub/x.CSS";'],['docs/sub/x.CSS','@import "../base.css";div{background:url(../bg.png)}']]);
+ const read=async(p:string)=>css.get(p)??null;
+ const paths=['docs/base.css','docs/sub/x.CSS','docs/bg.png','docs/img2.png','docs/other.html','missing.css'];
+ const single=await Promise.all(paths.map(p=>isPageDependency(p,page,'docs/p.html',read)));
+ assert.deepEqual(single,[true,true,true,true,false,false]);
+ for(let mask=0;mask<1<<paths.length;mask++){
+  const changed=new Set(paths.filter((_,i)=>mask&(1<<i)));
+  const batch=await isPageDependency(changed,page,'docs/p.html',read);
+  assert.equal(batch,single.some((hit,i)=>hit&&changed.has(paths[i])));
+ }
 });

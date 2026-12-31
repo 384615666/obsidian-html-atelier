@@ -166,3 +166,8 @@ function relPathFrom(fromDir:string,toPath:string):string|null{
  return [...ups,...rest].join('/')||to[to.length-1];
 }
 
+
+// 文件选择器给出库路径。写入 HTML 前改成相对于页面的 URL,保留中文可读性。
+export function pickedFileRef(page:string,file:string):string{
+ return (relPathFrom(dirOf(page),file)??file).replace(/[%#?]/g,c=>encodeURIComponent(c));
+}

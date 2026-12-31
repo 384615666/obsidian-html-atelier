@@ -69,7 +69,7 @@ export class ViewToolbar {
  constructor(parent:HTMLElement,private getTarget:()=>ToolbarTarget,t:Translator,opts:ToolbarOptions){
   this.el=parent.createDiv({cls:'html-atelier-toolbar'});
   const btn=(host:HTMLElement,key:Parameters<Translator>[0],icon:string,run:(el:HTMLButtonElement)=>void,cls='')=>{
-   const b=host.createEl('button',{cls:'html-atelier-button '+cls,attr:{'aria-label':t(key),title:t(key),'type':'button'}});
+   const b=host.createEl('button',{cls:'html-atelier-button '+cls,attr:{'aria-label':t(key),'type':'button'}});
    const i=b.createSpan();setIcon(i,icon);
    b.addEventListener('click',()=>run(b));
    this.labels.push({el:b,key});
@@ -121,7 +121,7 @@ export class ViewToolbar {
  relabel(t:Translator):void {
   for(const {el,key} of this.labels){
    if(el.classList.contains('html-atelier-mode-label'))el.setText(t(key));
-   else{el.setAttribute('aria-label',t(key));el.setAttribute('title',t(key));}
+   else el.setAttribute('aria-label',t(key));
   }
  }
 

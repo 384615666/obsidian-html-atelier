@@ -220,3 +220,19 @@ test('A16 audit 回归:被阻止的保存也关闭输入分组(audit/core S3)',a
  s2.consumeQueuedExternal();
  assert.equal(s2.hasQueuedExternal,false);
 });
+
+test('A16 未确认的源码输入阻止自动采用外部版本,重复通知不能解除冲突',async()=>{
+ const s=new DocumentSession('a.html','base','base');
+ const io=mockIO({text:'remote'});
+ assert.equal(s.externalChange('base',true),null);
+ assert.equal(s.externalChange('remote',true)?.adopted,false);
+ assert.equal(s.contentState,'conflict');
+ assert.equal(s.externalChange('remote')?.adopted,false);
+ assert.equal(s.baseSource,'base');
+ assert.equal(s.workingSource,'base');
+ assert.equal(s.revision,0);
+ s.applyEdit([sp('base',0,0,'拼')],{kind:'source'});
+ assert.equal((await s.save(io)).result,'blocked');
+ assert.equal(io.writes,0);
+ assert.equal(s.workingSource,'拼base');
+});

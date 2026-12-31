@@ -21,8 +21,12 @@ Object.defineProperty(ItemView.prototype,'registerDomEvent',{writable:true,confi
 // navigation:宿主的 View.navigation —— 文档视图为 true,侧栏 ItemView 为 false。
 // getActiveFile 的回退逻辑依赖它(见 main.ts 的 htmlStillActive 说明),桩必须带上。
 export class FileView extends ItemView {file:TFile|null=null;navigation=true;}
-export class Plugin {app=w.testApp;factories=new Map();commands:any[]=[];async loadData(){return w.savedPluginData??null;}async saveData(d:any){w.savedPluginData=JSON.parse(JSON.stringify(d));}registerView(t:string,fn:any){this.factories.set(t,fn);}registerExtensions(){}registerMarkdownCodeBlockProcessor(lang:string,fn:any){w.codeBlockProcessors=(w.codeBlockProcessors??[]).filter((x:any)=>x.lang!==lang);w.codeBlockProcessors.push({lang,fn});}addSettingTab(){}registerDomEvent(){}addCommand(c:any){this.commands.push(c);}registerEvent(e:any){} }
-export class Modal {contentEl=document.createElement('div');titleEl=document.createElement('h2');constructor(public app:any){}open(){document.body.append(this.contentEl);(this as any).onOpen();}close(){this.contentEl.remove();}}
+export class Plugin {app=w.testApp;factories=new Map();commands:any[]=[];async loadData(){return w.savedPluginData??null;}async saveData(d:any){w.savedPluginData=JSON.parse(JSON.stringify(d));}registerView(t:string,fn:any){this.factories.set(t,fn);}registerExtensions(){}registerMarkdownCodeBlockProcessor(lang:string,fn:any){w.codeBlockProcessors=(w.codeBlockProcessors??[]).filter((x:any)=>x.lang!==lang);w.codeBlockProcessors.push({lang,fn});}addSettingTab(){}registerDomEvent(){}addCommand(c:any){this.commands.push(c);return c;}registerEvent(e:any){} }
+export class Modal {contentEl=document.createElement('div');titleEl=document.createElement('h2');constructor(public app:any){}open(){
+ // 与宿主的模态层相同,始终浮在状态栏之上。普通文档流会把底部操作挡住。
+ Object.assign(this.contentEl.style,{position:'fixed',top:'10%',left:'20%',width:'60%',maxHeight:'80%',overflow:'auto',zIndex:'100',background:'var(--background-primary)'});
+ document.body.append(this.contentEl);(this as any).onOpen();
+ }close(){(this as any).onClose?.();this.contentEl.remove();}}
 export class Notice {constructor(message:string){w.notices.push(message);}}
 export function setIcon(el:HTMLElement,icon:string){el.setAttribute('data-icon',icon);el.textContent=({eye:'◉','mouse-pointer-2':'↖','undo-2':'↶',save:'▣','rotate-ccw':'↶','text-cursor-input':'I'} as any)[icon]||'◇';}
 export class WorkspaceLeaf {}
@@ -35,14 +39,16 @@ export class Menu {items:MockMenuItem[]=[];shownAt:{x:number;y:number}|null=null
  constructor(){((globalThis as {__menus?:Menu[]}).__menus??=[]).push(this);}
  addItem(fn:(i:unknown)=>void){const item:MockMenuItem={title:'',onClick:null};
   const api={setTitle:(t:string)=>{item.title=t;return api;},setIcon:()=>api,
-   onClick:(cb:()=>void)=>{item.onClick=cb;return api;},setDisabled:()=>api};
+   onClick:(cb:()=>void)=>{item.onClick=cb;return api;},setDisabled:()=>api,setChecked:()=>api};
   fn(api);this.items.push(item);return this;}
  addSeparator(){}
  showAtPosition(pos?:{x?:number;y?:number}){this.shownAt={x:pos?.x??0,y:pos?.y??0};
   ((globalThis as {__menuShows?:unknown[]}).__menuShows??=[]).push({...this.shownAt,titles:this.items.map(i=>i.title)});}
  showAtMouseEvent(evt?:{clientX?:number;clientY?:number}){this.shownAt={x:evt?.clientX??0,y:evt?.clientY??0};}}
 export class SuggestModal{contentEl=document.createElement('div');constructor(public app:any){}open(){(this as any).onOpen?.();}close(){}}
-export class FuzzySuggestModal extends SuggestModal{}
+export class FuzzySuggestModal extends SuggestModal{
+ open(){w.lastPicker=this;}
+}
 export class TFolder{path='';}
 export class MarkdownView{editor={replaceSelection(){}};containerEl=document.createElement('div');navigation=true;file:any=null;getViewType(){return 'markdown';}}
 export class PluginSettingTab{containerEl=document.createElement('div');constructor(public app:any,public plugin:any){}display(){}hide(){}}
@@ -55,6 +61,7 @@ export class Component{addChild(){return {};}}
 // (用户直接面对的一页)在浏览器探针里完全看不见 —— "下拉里显示的是不是本地化文字"
 // 这类问题也就无从验证(用户反馈 2026-09-15)。
 export class Setting{
+ get settingEl(){return this.el;}
  el:HTMLElement;
  nameEl:HTMLElement;
  descEl:HTMLElement;
@@ -76,6 +83,7 @@ export class Setting{
  addDropdown(fn:(d:unknown)=>void){
   const select=document.createElement('select');
   const api={addOption:(v:string,label?:string)=>{const o=document.createElement('option');o.value=v;o.textContent=label??v;select.append(o);return api;},
+   selectEl:select,
    setValue:(v:string)=>{select.value=v;return api;},
    getValue:()=>select.value,
    onChange:(cb:(v:string)=>void)=>{select.addEventListener('change',()=>cb(select.value));return api;}};
@@ -94,7 +102,7 @@ export class Setting{
  }
  addText(fn:(t:unknown)=>void){
   const input=document.createElement('input');input.type='text';
-  const api={setValue:(v:string)=>{input.value=v;return api;},
+  const api={inputEl:input,setValue:(v:string)=>{input.value=v;return api;},
    getValue:()=>input.value,
    onChange:(cb:(v:string)=>void)=>{input.addEventListener('input',()=>cb(input.value));return api;}};
   this.controlEl.append(input);

@@ -127,7 +127,7 @@ test('A29 audit 回归:首次保存正式写丢失时从 .tmp 回退(audit/draft
  const orig=a.write.bind(a);
  a.write=async(p,data)=>{if(p.endsWith('.tmp'))await orig(p,data);}; // 正式写静默丢失(进程崩溃)
  a.remove=async()=>{/* 崩溃同样跳过了临时清理 */};
- await s.saveDraft(RECORD);
+ await assert.rejects(s.saveDraft(RECORD));
  const loaded=await s.loadDraft('pages/a.html');
  assert.equal(loaded?.workingSource,'<p>b</p>');
  assert.equal(loaded?.revision,3);
@@ -140,7 +140,7 @@ test('A29 audit 回归:正式文件撕裂时回退 .tmp 中较新的有效快照
  const orig=a.write.bind(a);
  a.write=async(p,data)=>{if(p.endsWith('.tmp'))await orig(p,data);};
  a.remove=async()=>{/* 模拟崩溃跳过清理 */};
- await s.saveDraft({...RECORD,workingSource:'<p>new</p>',revision:4,updatedAt:2});
+ await assert.rejects(s.saveDraft({...RECORD,workingSource:'<p>new</p>',revision:4,updatedAt:2}));
  const finalKey=[...a.files.keys()].find(k=>k.startsWith('drafts/')&&k.endsWith('.json')&&!k.endsWith('.tmp'))!;
  a.files.set(finalKey,'torn{');
  const loaded=await s.loadDraft('pages/a.html');
@@ -223,4 +223,45 @@ test('报告5 N1 回归:正式文件与 .tmp 并存时必须取 revision 较新�
  const other=sealDraftRecord({...RECORD,filePath:'pages/other.html',revision:9,updatedAt:3});
  a.files.set(`${finalPath}.tmp`,JSON.stringify(other));
  assert.equal((await s.loadDraft('pages/a.html'))?.revision,3);
+});
+
+test('草稿身份:本机仅存的 .tmp 可操作,同设备改名副本与错放的异机记录不可冒充本机',async()=>{
+ const a=memAdapter(),store=new DraftStore(a,'drafts',RECORD.deviceId);
+ await store.saveDraft(RECORD);
+ const final=[...a.files.keys()].find(k=>k.endsWith('.json'))!;
+ const text=a.files.get(final)!;
+ a.files.delete(final);
+ a.files.set(final+'.tmp',text);
+ a.files.set('drafts/backup.json',text);
+ const {records}=await store.listDrafts();
+ assert.deepEqual(records.map(r=>r.origin),['local','copy']);
+ assert.equal((await store.loadDraft(RECORD.filePath))?.workingSource,RECORD.workingSource);
+ a.files.set(final,JSON.stringify(sealDraftRecord({...RECORD,deviceId:'other',revision:99})));
+ assert.equal((await store.loadDraft(RECORD.filePath))?.deviceId,RECORD.deviceId);
+ a.files.delete(final+'.tmp');
+ assert.equal(await store.loadDraft(RECORD.filePath),null);
+});
+
+test('错放的异机备份和路径不符的有效记录不能被本机删除或覆盖',async()=>{
+ for(const key of ['deviceId','filePath']){
+  for(const suffix of ['','.tmp']){
+   const a=memAdapter(),s=new DraftStore(a,'drafts',RECORD.deviceId);
+   await s.saveDraft(RECORD);
+   const final=[...a.files.keys()].find(p=>p.endsWith('.json'))!;
+   const other=sealDraftRecord({...RECORD,[key]:'other',revision:8});
+   a.files.set(final+suffix,JSON.stringify(other));
+   const before=[...a.files];
+   await assert.rejects(s.saveDraft({...RECORD,revision:10}));
+   await assert.rejects(s.removeDraft(RECORD.filePath));
+   assert.deepEqual([...a.files],before);
+  }
+ }
+});
+
+test('正式文件静默写坏时保留已校验的临时副本并报告失败',async()=>{
+ const a=memAdapter(),s=new DraftStore(a,'drafts',RECORD.deviceId);
+ const write=a.write.bind(a);
+ a.write=async(p,text)=>write(p,p.endsWith('.tmp')?text:'truncated');
+ await assert.rejects(s.saveDraft(RECORD));
+ assert.equal((await s.loadDraft(RECORD.filePath))?.workingSource,RECORD.workingSource);
 });

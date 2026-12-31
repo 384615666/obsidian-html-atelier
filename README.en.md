@@ -139,13 +139,13 @@ Embeds read the **saved file**, not the unsaved draft; use the embed's refresh b
 
 ### Sidebar workbench
 
-- **Search bar**: find and replace within the current draft, with case matching and Replace all; matches crossing formatting boundaries are skipped and counted.
+- **Search** highlights matching text in the current draft. Press Enter for the next match, Shift+Enter for the previous match or Esc to clear. Replace all respects case matching and reports skipped matches across formatting boundaries.
 - **Edit / Outline / Changes / Links**: edit the selected object, jump to headings and text, locate and restore text changes; the Links tab holds backlinks, outgoing links and referenced assets.
 - The footer shows the save button plus save / draft / conflict status and missing-file warnings.
 
 ### Drafts & conflicts
 
-- Draft backup is on by default and stored per device under `.obsidian/plugins/html-atelier/drafts/`; drafts are restored when the file is reopened, including after a restart.
+- Draft backup is on by default and stored per device under `.obsidian/plugins/html-atelier/drafts/`. Reopening a file, including after a restart, restores only this device’s draft. Draft manager lists other devices’ drafts and renamed backup copies as read-only; you cannot open or discard them there.
 - When the content on disk differs from the last saved base, a conflict is reported: three-way merge (my draft / disk version / common base), use the disk version, or save the draft as a separate file.
 - **More → Draft manager…** lets you search drafts, open the original or discard drafts; **Save as** can rewrite local relative references without copying assets.
 
@@ -170,7 +170,7 @@ Embeds read the **saved file**, not the unsaved draft; use the embed's refresh b
 - Zoom: 25% / 50% / 75% / 100% / 125% / 150% / 200%; width 240–3840 px.
 - Reading-position memory: the last 200 files by default, configurable 20–2000.
 - Script-mode inline caps: 8 MiB per file, 4 MiB per script, 32 MiB per preview build.
-- UI text follows the language setting; command-palette names, object-type labels, embed buttons and errors, and the default save-as suffix remain Chinese-only.
+- Command names, sidebar labels, embed buttons, dialogs and the default copy suffix follow the interface language.
 </details>
 
 ## Safety model

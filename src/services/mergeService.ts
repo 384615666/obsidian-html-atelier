@@ -39,16 +39,15 @@ export class MergeService {
  // 会话正忙(保存中)时返回 'busy' 而不是强行接管:此前 finally 无条件把 operation
  // 复位为 idle,等于把别人持有的保存锁抢走,写入中途的编辑被接受并落盘损坏文件
  // (审计 round4 BUG 6)。调用方必须把 'busy' 如实告知用户。
- async apply(file:TFile,session:DocumentSession,st:MergeSessionState,merged:string):
+ async apply(file:TFile,session:DocumentSession,st:MergeSessionState,merged:string,stillCurrent:()=>boolean=()=>true):
   Promise<'applied'|'expired'|'missing'|'busy'>{
   if(session.operation!=='idle')return 'busy';
   let disk:string|null=null;
   try{disk=await this.app.vault.read(file);}catch{return 'missing';}
-  if(disk!==st.remoteSnapshot)return 'expired';
+  if(disk!==st.remoteSnapshot||!stillCurrent()||this.isExpired(session,st))return 'expired';
   if(session.operation!=='idle')return 'busy'; // 读盘期间会话可能已被占用
   session.operation='merging';
   try{
-   if(session.revision!==st.localRevision||session.historyEpoch!==st.localEpoch)return 'expired';
    session.applyMergeResult(merged,disk);
    return 'applied';
   }finally{

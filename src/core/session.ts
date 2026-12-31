@@ -30,7 +30,8 @@ export interface ApplyEditOptions {
  now?:number;
 }
 
-export const CONFLICT_SENTINEL=Symbol('html-atelier-conflict');
+// 适配器按对象身份识别中止,不能把同名 I/O 错误误判为冲突。
+export const CONFLICT_SENTINEL=new Error('html-atelier-conflict');
 
 // 每文件内容会话（报告 §12.2/12.4）：
 // - workingSource 是唯一内容真相；dirty = workingSource !== baseSource（保持"改回原文即 clean"）；
@@ -48,6 +49,8 @@ export class DocumentSession {
  index:unknown=null;
  baseHash:string;
  private pendingExternal=false;
+ // 视图关闭时若保存尚在进行,先等锁释放,才能提交保存期间新输入的内容。
+ saveFinished:Promise<void>|null=null;
  // 保存/合并期间收到过外部变化时为 true；宿主必须在操作结束后读取磁盘并补发 externalChange。
  get hasQueuedExternal(){return this.pendingExternal;}
 
@@ -81,7 +84,7 @@ export class DocumentSession {
 
  undo(){return this.guardedMove(()=>this.controller.undo());}
  redo(){return this.guardedMove(()=>this.controller.redo());}
- private guardedMove(move:()=>{source:string}){
+ private guardedMove(move:()=>ReturnType<TransactionController['undo']>){
   if(this.operation!=='idle')throw new Error('当前正在保存或合并，撤销/重做暂时禁用');
   if(this.contentState==='missing')throw new Error('原文件已删除，历史不可用');
   const result=move();
@@ -105,6 +108,8 @@ export class DocumentSession {
   if(this.contentState==='missing')return {result:'missing'};
   if(!this.dirty)return {result:'clean'};
   this.operation='saving';this.lastError=null;
+  let finish!:()=>void;
+  this.saveFinished=new Promise<void>(resolve=>{finish=resolve;});
   try{
    const outcome=await io.process(current=>current===this.baseSource?this.workingSource:null);
    if(outcome==='written'){
@@ -118,6 +123,8 @@ export class DocumentSession {
    return {result:'io-error'};
   }finally{
    this.operation='idle';
+   this.saveFinished=null;
+   finish();
    // 注意:这里**不能**清 pendingExternal。保存期间排队的外部变化必须由宿主在保存
    // 结束后读取磁盘补发;在此清除会让"排队"实际上被丢弃,会话随后自认与磁盘同步,
    // 下一次保存就把对方版本覆盖掉(审计 round4 BUG 21)。
@@ -130,10 +137,11 @@ export class DocumentSession {
  // 外部变化（vault modify）。operation 非 idle 时排队，由保存结束后宿主补发。
  // 干净内容的外部更新：采用磁盘版本，递增 revision 并开启新 epoch（旧历史丢弃并返回）。
  // 有本地改动：进入 conflict，Local 保留，普通保存禁用。
- externalChange(diskSource:string):{adopted:boolean; droppedHistory:HistoryEvent[]}|null {
+ // pendingLocal:编辑器还有尚不能提交的输入(例如正在选词),此时即使工作副本未变也不能前移基准。
+ externalChange(diskSource:string,pendingLocal=false):{adopted:boolean; droppedHistory:HistoryEvent[]}|null {
   if(this.operation!=='idle'){this.pendingExternal=true;return null;}
   if(diskSource===this.baseSource)return null;
-  if(this.workingSource===this.baseSource){
+  if(!pendingLocal&&this.contentState!=='conflict'&&this.workingSource===this.baseSource){
    const dropped=this.controller.resetForExternalLoad(diskSource);
    this.workingSource=diskSource;this.baseSource=diskSource;this.baseHash=fingerprint(diskSource);
    this.contentState='clean';

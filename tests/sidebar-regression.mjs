@@ -20,23 +20,39 @@ const errors=[];page.on('pageerror',e=>errors.push(e.message));
 const fixture='<h1 id="main">Main</h1><h2 id="first">First</h2><h2>Duplicate</h2><h2>Duplicate</h2>'+Array.from({length:12},(_,i)=>`<p>Search item ${i}</p>`).join('');
 async function load(path,source){await page.evaluate(async({path,source})=>{const h=window.harness,f=new window.TFileCtor(path);h.files.set(path,source);h.main.view.file=f;await h.main.view.onLoadFile(f);h.emit('active-leaf-change',h.main);},{path,source});}
 async function settings(language,size){await page.evaluate(({language,size})=>{const p=window.harness.plugin;p.applySettings({...p.settings,ui:{...p.settings.ui,language}});for(const [name,delta] of [['small',0],['smaller',-1],['medium',1]])document.documentElement.style.setProperty('--font-ui-'+name,`${size+delta}px`);},{language,size});}
+// Obsidian 根据 aria-label 显示气泡。title 即使在外层 label 上也会触发系统提示。
+async function checkTooltipLabels(language){
+ const checkbox=page.locator('.html-atelier-caselabel input');
+ assert.equal(await checkbox.getAttribute('aria-label'),language==='en'?'Match case':'区分大小写');
+ assert.equal(await page.locator('.html-atelier-replacetoggle').getAttribute('aria-label'),language==='en'?'Show or hide replace':'展开或收起替换');
+ const duplicate=await page.locator('.html-atelier-panel [aria-label]').evaluateAll(els=>
+  els.filter(el=>el.closest('[title]')?.title).map(el=>el.getAttribute('aria-label')));
+ assert.deepEqual(duplicate,[],'提示不应同时来自 aria-label 和自身或父级的 title');
+}
 try{
  await page.goto(pathToFileURL(resolve('test-results/sidebar-regression.html')).href);await page.waitForFunction(()=>window.ready);
  await load('demo/sidebar-a.html',fixture);
+ await checkTooltipLabels('zh-CN');
+ const matchCase=page.getByRole('checkbox',{name:'区分大小写'});
+ await matchCase.click();
+ assert.equal(await matchCase.isChecked(),true);
+ await matchCase.press('Space');
+ assert.equal(await matchCase.isChecked(),false);
  // D2/D3: two languages, both sides of the container breakpoint, larger UI text.
  let layouts=0;
  for(const language of ['zh-CN','en'])for(const size of [13,17]){
   await settings(language,size);
+  await checkTooltipLabels(language);
   for(const width of [220,250,260,280,285,290,300,310,360]){
    await page.locator('#sidebar').evaluate((el,w)=>el.style.width=w+'px',width);
    const result=await page.evaluate(()=>{
     const p=document.querySelector('.html-atelier-panel');
     const labels=[...p.querySelectorAll('.html-atelier-tablabel,.html-atelier-mode-label')];
-    return {overflow:p.scrollWidth>p.clientWidth+1,labels:labels.map(el=>{const r=el.getBoundingClientRect(),b=el.closest('button'),br=b.getBoundingClientRect();return{contained:r.left>=br.left-1&&r.right<=br.right+1,ellipsis:getComputedStyle(el).textOverflow==='ellipsis',title:b.title,aria:b.getAttribute('aria-label')};}),font:parseFloat(getComputedStyle(p.querySelector('.html-atelier-tabs button')).fontSize)};
+    return {overflow:p.scrollWidth>p.clientWidth+1,labels:labels.map(el=>{const r=el.getBoundingClientRect(),b=el.closest('button'),br=b.getBoundingClientRect();return{contained:r.left>=br.left-1&&r.right<=br.right+1,ellipsis:getComputedStyle(el).textOverflow==='ellipsis',label:el.textContent,aria:b.getAttribute('aria-label')};}),font:parseFloat(getComputedStyle(p.querySelector('.html-atelier-tabs button')).fontSize)};
    });
    assert.equal(result.overflow,false,JSON.stringify({language,size,width,result}));
    assert.equal(result.font,size-1);
-   for(const label of result.labels){assert.ok(label.contained&&label.ellipsis&&label.title&&label.aria,JSON.stringify({width,label}));}
+   for(const label of result.labels){assert.ok(label.contained&&label.ellipsis&&label.aria&&label.label===label.aria,JSON.stringify({width,label}));}
    layouts++;
   }
  }
@@ -75,10 +91,11 @@ try{
  assert.equal(await page.locator('[aria-current="location"]').count(),0,'Ambiguous duplicate heading must not be guessed');
  // D5: visual and accessible static labels both hot-switch.
  await settings('en',13);
+ await checkTooltipLabels('en');
  for(const [i,name] of ['Undo','Redo'].entries()){
-  const b=page.locator('.html-atelier-statusactions button').nth(i);assert.equal(await b.getAttribute('aria-label'),name);assert.equal(await b.getAttribute('title'),name);
+  const b=page.locator('.html-atelier-statusactions button').nth(i);assert.equal(await b.getAttribute('aria-label'),name);assert.equal(await b.getAttribute('title'),null);
  }
  assert.equal(await page.locator('input[type=search]').getAttribute('aria-label'),'Search text');
  assert.deepEqual(errors,[]);
- console.log(`Sidebar regressions passed: ${layouts} width/language/font layouts, ${heights} wheel-reachability cases, per-file outline state, ambiguous selection, hot relabel.`);
+ console.log(`Sidebar regressions passed: ${layouts} width/language/font layouts, ${heights} wheel-reachability cases, per-file outline state, ambiguous selection, hot relabel, single tooltip source.`);
 }finally{await browser.close();}

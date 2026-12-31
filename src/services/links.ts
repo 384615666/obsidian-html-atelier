@@ -198,7 +198,16 @@ export class LinkRouter {
   }else if(resolved.kind==='unsupported'&&resolved.reason==='not-found'){
    if(opts.onRelink)addLocal(t('menuRelink'),'link-2',opts.onRelink);
   }
-  const doc=(event.target as Element).ownerDocument;menu.showAtPosition({x:event.clientX,y:event.clientY},doc);
+  // 预览是 srcdoc,没有 Obsidian 注入的 Document.win。把点击坐标换到真正的
+  // 宿主文档,同时计入 iframe 的预览缩放,否则 1.16.2 抛错或菜单出现在别处。
+  const doc=(event.target as Element).ownerDocument;
+  const frame=doc.defaultView?.frameElement;
+  if(frame){
+   const rect=frame.getBoundingClientRect();
+   const x=rect.left+event.clientX*rect.width/(frame.clientWidth||rect.width||1);
+   const y=rect.top+event.clientY*rect.height/(frame.clientHeight||rect.height||1);
+   menu.showAtPosition({x,y},frame.ownerDocument);
+  }else menu.showAtPosition({x:event.clientX,y:event.clientY},doc);
  }
 
  // 复制地址:F03 规则——HTTP 复制完整 URL;库内复制规范化库根相对路径(不泄露绝对路径)

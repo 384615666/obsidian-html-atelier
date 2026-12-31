@@ -62,7 +62,7 @@ export function decodeRawWithMap(raw:string):{text:string; map:[number,number][]
 // 绝不用错误偏移构造映射。
 // 实体处理分三层：已知实体按解码值精确匹配；未知的规范实体(&…;)按"解码为单个码点"
 // 通用消费(audit/parsing R9:不能因实体表不全而丢弃整个文本节点);'&' 后非规范形式按字面量。
-function alignValueToSlice(value:string,slice:string):[number,number][]|null {
+export function alignValueToSlice(value:string,slice:string):[number,number][]|null {
  const map:[number,number][]=[];
  let i=0;
  for(let v=0;v<value.length;){
@@ -217,6 +217,8 @@ export function rangesForLogical(container:TextContainer,lStart:number,lEnd:numb
  for(let i=from;i<to;i++){
   const m=container.map[i];
   const last=ranges[ranges.length-1];
+  // 同一个数字实体解码出的代理对共用源区间,只计入一次。
+  if(last&&last.nodeId===m.nodeId&&last.srcEnd===m.srcEnd&&last.srcStart<=m.srcStart)continue;
   if(last&&last.nodeId===m.nodeId&&last.srcEnd===m.srcStart)last.srcEnd=m.srcEnd;
   else ranges.push({nodeId:m.nodeId,srcStart:m.srcStart,srcEnd:m.srcEnd});
  }

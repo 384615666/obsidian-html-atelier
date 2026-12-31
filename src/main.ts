@@ -1,9 +1,9 @@
-import {MarkdownView, Notice, Plugin, TFile, WorkspaceLeaf} from 'obsidian';
-import {DocumentSession} from './core/session';
+import {type Command,MarkdownView, Notice, Plugin, TFile, WorkspaceLeaf} from 'obsidian';
+import {CONFLICT_SENTINEL,DocumentSession,type SessionIO} from './core/session';
 import {TextPatch} from './core/patch';
 import {AtelierSettings,normalizeSettings} from './settings/schema';
 import {AtelierSettingTab} from './settings/tab';
-import {createTranslator,resolveLocale,Translator} from './i18n';
+import {createTranslator,resolveLocale,Translator,type TranslationKey} from './i18n';
 import {LinkRouter,electronBrowserLauncher,resolveLink,type ResolvedLink} from './services/links';
 import {backlinksFor} from './services/linkIndex';
 import {NavigationService} from './services/nav';
@@ -68,7 +68,7 @@ export default class HtmlAtelier extends Plugin {
   // 全部服务先构造,再执行一次性迁移(迁移依赖 drafts;顺序错误会在有旧草稿的库中
   // 中断 onload,导致视图/命令全部未注册——实测教训)
   this.sidebar=new SidebarCoordinator(this.app,()=>this.settings,this.t);
-  this.drafts=new DraftsService(this.app,()=>this.settings,getDeviceId());
+  this.drafts=new DraftsService(this.app,()=>this.settings,getDeviceId(),path=>this.sessions.get(path));
   // 草稿状态多在防抖定时器里异步变化,面板必须被通知到,否则改字后一直显示"待备份"
   this.drafts.onStatusChange=()=>this.refreshPanels();
   this.noteRef=new NoteReferenceService(this.app,this.t);
@@ -112,6 +112,7 @@ export default class HtmlAtelier extends Plugin {
  onunload(){
   this.unloading=true;
   if(this.linksTimer!==null){window.clearTimeout(this.linksTimer);this.linksTimer=null;}
+  for(const view of this.htmlViews())view.flushSourceSync(false);
   // 尽最大努力提交(设计 §11.3):不等待写盘,退出流程不因我们变慢
   for(const session of this.sessions.values())if(session.dirty)void this.drafts.flush(session);
  }
@@ -120,8 +121,17 @@ export default class HtmlAtelier extends Plugin {
   return {
    getSession:(file:TFile)=>this.getSession(file),
    save:(file:TFile,session:DocumentSession)=>this.saveFile(file,session),
-   onSessionEdited:(_file:TFile,session:DocumentSession)=>{this.drafts.scheduleSave(session);this.refreshPanels();},
-   onSelectChanged:(sel:SelectionInfo|null)=>{
+   onSessionEdited:(_file:TFile,session:DocumentSession,sourceEdit:boolean)=>{
+    for(const v of this.htmlViews())if(v.session===session){
+     // 源码可增删标签与样式,仅按文字 id 更新会把新文字填到旧元素。
+     if(sourceEdit)v.renderFrame(true);
+     else v.syncSourceFromSession();
+    }
+    this.drafts.scheduleSave(session);
+    this.refreshPanels();
+   },
+   onSelectChanged:(sel:SelectionInfo|null,session:DocumentSession|null)=>{
+    if(session&&this.activeHtmlView()?.session!==session)return;
     (window as unknown as {htmlAtelierSelection?:SelectionInfo|null}).htmlAtelierSelection=sel;
     this.refreshPanels(true);
    },
@@ -148,7 +158,7 @@ export default class HtmlAtelier extends Plugin {
    getActiveSession:()=>{
     const view=this.activeHtmlView();
     if(!view?.session||!view.file)return null;
-    return {session:view.session,filePath:view.file.path};
+    return {session:view.session,filePath:view.file.path,pendingSource:view.hasPendingSource()};
    },
    activeFilePath:()=>this.activeHtmlView()?.file?.path??null,
    applyTextPatch:(patch:TextPatch,origin?:'edit'|'restore')=>this.activeHtmlView()?.applyTextPatch(patch,origin),
@@ -169,21 +179,22 @@ export default class HtmlAtelier extends Plugin {
     return this.activeHtmlView()?.locateLogical(containerIndex,lStart,lEnd)??false;
    },
    saveActive:()=>{const v=this.activeHtmlView();if(v?.file&&v.session)void this.saveFile(v.file,v.session);},
-   undo:()=>{const v=this.activeHtmlView();if(!v?.session)return;try{v.session.undo();this.afterHistoryMove(v,v.session);}catch(e){new Notice(e instanceof Error?e.message:String(e));}},
-   redo:()=>{const v=this.activeHtmlView();if(!v?.session)return;try{v.session.redo();this.afterHistoryMove(v,v.session);}catch(e){new Notice(e instanceof Error?e.message:String(e));}},
+   undo:()=>this.moveHistory('undo'),
+   redo:()=>this.moveHistory('redo'),
    openFileByPath:(path:string)=>{void this.app.workspace.openLinkText(path,'',false);},
    pickLibraryFile:async(filter:(f:{path:string; extension:string})=>boolean)=>{
     return new Promise<string|null>(resolve=>{
-     filePickerModal(this.app,f=>filter({path:f.path,extension:f.extension}),path=>resolve(path));
+     filePickerModal(this.app,f=>filter({path:f.path,extension:f.extension}),path=>resolve(path),()=>resolve(null));
     });
    },
    importImage:async()=>{
+    const view=this.activeHtmlView(),session=view?.session;
+    if(!view||!session)return null;
     const input=createEl('input');
     input.type='file';
     input.accept='image/*';
-    const picked=await new Promise<File|null>(r=>{input.addEventListener('change',()=>r(input.files?.[0]??null));input.click();});
-    if(!picked)return null;
-    const view=this.activeHtmlView();
+    const picked=await new Promise<File|null>(r=>{input.addEventListener('change',()=>r(input.files?.[0]??null));input.addEventListener('cancel',()=>r(null));input.click();});
+    if(!picked||this.activeHtmlView()?.session!==session)return null;
     const dir=view?.file?.parent?.path&&view.file.parent.path!=='/'?view.file.parent.path:'';
     const ext=picked.name.match(/(\.[^.]+)$/)?.[1]??'';
     const stem=picked.name.replace(/(\.[^.]+)$/,'');
@@ -200,9 +211,9 @@ export default class HtmlAtelier extends Plugin {
    conflictOpen:()=>this.openConflict(),
    adoptRemote:()=>void this.adoptRemote(),
    exportDraftAsCopy:()=>this.openSaveAs(),
-   searchAll:(q:string,caseSensitive:boolean,includeHidden:boolean)=>{
-    void q;void caseSensitive;void includeHidden;return [];
-   },
+   flushSource:()=>this.activeHtmlView()?.flushSourceSync()??false,
+   revealMatch:(ranges:import('./parsing/textMap').SourceRange[])=>this.activeHtmlView()?.revealMatch(ranges),
+   clearMatch:()=>this.activeHtmlView()?.clearMatch(),
    // 链接区(资源标签):反链反演自公开的 resolvedLinks;出链用与 LinkRouter 同一解析器。
    // 基路径由面板传本会话文件路径 —— 活动视图在多 HTML 视图时可能是另一个文件
    listBacklinks:(path:string)=>backlinksFor(this.app.metadataCache.resolvedLinks,path),
@@ -243,60 +254,84 @@ export default class HtmlAtelier extends Plugin {
 
  private activeHtmlView():HtmlFileView|null{
   const view=this.app.workspace.getActiveViewOfType(HtmlFileView);
-  if(view)return view;
-  return this.htmlViews().find(v=>v.session!==null)??null;
+  if(view)return view.file&&view.session?.filePath===view.file.path?view:null;
+  // 点击侧栏后,真正的文档由宿主保留。不能取第一个后台标签,否则在 B 的
+  // 侧栏里点击保存/撤销可能修改 A。相同文件多开时优先最近激活的视图。
+  const file=this.app.workspace.getActiveFile();
+  if(!file)return null;
+  const matches=this.htmlViews().filter(v=>v.file?.path===file.path&&v.session?.filePath===file.path);
+  return this.active&&matches.includes(this.active)?this.active:matches[0]??null;
  }
 
  // ---- 会话与保存(§12.4/F26) ----
  private pendingSessions=new Map<string,Promise<DocumentSession>>();
  async getSession(file:TFile):Promise<DocumentSession>{
-  const existing=this.sessions.get(file.path);
+  const path=file.path;
+  const existing=this.sessions.get(path);
   if(existing)return existing;
-  const pending=this.pendingSessions.get(file.path);
+  const pending=this.pendingSessions.get(path);
   if(pending)return pending;
-  const load=this.loadSession(file);
-  this.pendingSessions.set(file.path,load);
-  try{return await load;}finally{this.pendingSessions.delete(file.path);}
+  const load=this.loadSession(file,path);
+  this.pendingSessions.set(path,load);
+  try{return await load;}finally{this.pendingSessions.delete(path);}
  }
- private async loadSession(file:TFile):Promise<DocumentSession>{
+ private async loadSession(file:TFile,path:string):Promise<DocumentSession>{
   const disk=await this.app.vault.read(file);
-  const recovered=await this.drafts.recover(file).catch(()=>null);
-  const session=new DocumentSession(file.path,disk,recovered?.workingSource??disk,
+  if(file.path!==path)return this.getSession(file);
+  // 磁盘快照是 Remote,不是草稿的共同基准。否则重开后合并会把磁盘独有的改动当成本地删除。
+  const recovered=await this.drafts.recover(file,disk).catch((e:unknown)=>{
+   new Notice(this.t('noticeDraftReloadFailed'),8000);
+   throw e;
+  });
+  if(file.path!==path)return this.getSession(file);
+  const session=new DocumentSession(file.path,recovered?.baseSource??disk,recovered?.workingSource??disk,
    {maxEvents:this.settings.editor.historyLimit,maxBytes:32*1024*1024,mergeDelayMs:this.settings.editor.mergeDelayMs},
    // nowRevision 必须继承草稿里的 revision:草稿层按单调 revision 拒绝旧写入,新会话若从 0 开始,
    // 则重开后前 N 次编辑(N = 上次会话最终 revision)全部被拒、备份静默失效
    // (审计 round4 BUG 3:实测 39 次连续失败)。
    recovered?.revision??0);
-  if(recovered)session.contentState=recovered.conflict?'conflict':'dirty';
+  if(recovered)session.contentState=recovered.conflict?'conflict':session.dirty?'dirty':'clean';
   // 初始草稿状态:关闭备份 → disabled;恢复出草稿 → saved(记录确实存在);
   // 否则 idle(干净,不显示草稿文案)。此前恒为初始值 'disabled',一打开就谎报"备份已关闭"。
-  session.draftStatus=this.settings.drafts.enabled?(recovered?'saved':'idle'):'disabled';
+  session.draftStatus=this.settings.drafts.enabled?(recovered&&(session.dirty||recovered.conflict)?'saved':'idle'):'disabled';
   this.sessions.set(file.path,session);
   return session;
  }
 
+ private flushSessionSources(session:DocumentSession):boolean{
+  return this.htmlViews().every(v=>v.session!==session||v.flushSourceSync());
+ }
+
  async saveFile(file:TFile,session:DocumentSession,quiet=false):Promise<boolean>{
+  // FileView.file 可能已切到新文件,旧会话仍在卸载。相同的原文不能证明文件身份。
+  if(file.path!==session.filePath||this.sessions.get(file.path)!==session)return false;
   const view=this.activeHtmlView();
-  view?.saveFocus();
-  const io={process:async(decide:(current:string)=>string|null)=>{
-   let result:'written'|'conflict'='conflict';
-   await this.app.vault.process(file,current=>{
-    const next=decide(current);
-    if(next===null)throw new Error('html-atelier-conflict');
-    result='written';
-    return next;
-   });
-   return result;
+  if(!this.flushSessionSources(session))return false;
+  if(view?.session===session)view.saveFocus();
+  const io:SessionIO={process:async decide=>{
+   try{
+    await this.app.vault.process(file,current=>{
+     const next=decide(current);
+     // 返回 current 也会触发一次写入。仅用专属哨兵中断事务,其余异常交给会话处理。
+     if(next===null)throw CONFLICT_SENTINEL;
+     return next;
+    });
+    return 'written';
+   }catch(e){
+    if(e===CONFLICT_SENTINEL)return 'conflict';
+    throw e;
+   }
   }};
   const outcome=await session.save(io);
   if(outcome.result==='written'){
-   await this.drafts.clearDraft(file.path,session);
+   // 卸载中的编辑器可能刚在保存锁释放时补交了新内容,不能取消它的草稿。
+   if(!session.dirty&&!await this.drafts.clearDraft(file.path,session))new Notice(this.t('noticeDraftCleanupFailed'),8000);
    // 保存写入的就是预览正在显示的 workingSource(session.save 只前移 baseSource,
    // 不改内容/revision),预览无需重建:原地清掉修改高亮即可。此前这里 renderFrame(true)
    // 先 empty 再等 srcdoc 异步构建,中间露出一帧空白(screencast 实测 40ms 处整帧白)。
    // 真正需要重绘的场景(外部修改、冲突合并、手动刷新)由各自路径调用 renderFrame。
    for(const v of this.htmlViews())if(v.session===session)v.applyChangeHighlights();
-   view?.restoreFocusAfterSave();
+   if(view?.session===session)view.restoreFocusAfterSave();
    await this.drainQueuedExternal(file,session);
    this.refreshPanels();
    return true;
@@ -314,21 +349,52 @@ export default class HtmlAtelier extends Plugin {
   return false;
  }
 
+ // 防抖期间会话可能仍然是 clean。先收取已确认的源码;若仍在选词或因
+ // 多窗口分叉无法提交,按存在本地编辑处理,不能把新磁盘版本当作编辑基准。
+ private applyExternalChange(session:DocumentSession,disk:string):boolean{
+  const pendingLocal=session.operation==='idle'&&disk!==session.baseSource&&
+   this.htmlViews().some(v=>v.session===session&&!v.flushSourceSync(false));
+  return session.externalChange(disk,pendingLocal)!==null;
+ }
+
  // 保存期间被排队的外部变化:保存一结束就读取磁盘补发,否则它会随标记一起被丢掉,
  // 会话自认干净而磁盘已是对方版本,下一次保存即覆盖(审计 round4 BUG 21)。
  private async drainQueuedExternal(file:TFile,session:DocumentSession):Promise<void>{
   if(!session.hasQueuedExternal||session.operation!=='idle')return;
   session.consumeQueuedExternal();
   const disk=await this.readOrNull(file);
-  if(disk!==null)session.externalChange(disk);
+  if(disk!==null&&this.applyExternalChange(session,disk)){
+   for(const v of this.htmlViews())if(v.session===session)v.renderFrame(true);
+  }
+ }
+
+ // 命令检查阶段只读取状态。真正撤销前先提交本轮输入,即使它是第一笔编辑。
+ private moveHistory(direction:'undo'|'redo',checking=false):boolean{
+  const view=this.activeHtmlView(),session=view?.session;
+  if(!view||!session)return false;
+  const pending=view.hasPendingSource();
+  const canMove=direction==='undo'?pending||session.controller.undoDepth>0:!pending&&session.controller.redoDepth>0;
+  if(!canMove)return false;
+  if(checking)return true;
+  if(!view.flushSourceSync())return false;
+  try{
+   const {event}=session[direction]();
+   this.afterHistoryMove(session,event.steps.some(step=>step.kind!=='text'));
+  }catch(e){new Notice(e instanceof Error?e.message:String(e));}
+  return true;
  }
 
  // 撤销/重做后的草稿同步(2026-09-30 复查):此前撤销/重做不碰草稿层,撤销回已保存
  // 内容后磁盘残留撤销前的旧草稿(onunload 只 flush 脏会话,删不掉它),重启后被
  // recover 当成未保存修改复活。现在按普通编辑处理:变干净 → 立即删草稿回 idle;
  // 仍有未保存修改 → 重新排队备份。
- private afterHistoryMove(v:HtmlFileView,session:DocumentSession){
-  v.syncTextNodes();
+ private afterHistoryMove(session:DocumentSession,sourceEdit:boolean){
+  for(const v of this.htmlViews())if(v.session===session){
+   if(sourceEdit){v.renderFrame(true);continue;}
+   v.syncSourceFromSession();
+   v.syncTextNodes();
+   v.applyChangeHighlights();
+  }
   if(!session.dirty&&session.contentState!=='conflict')void this.drafts.clearDraft(session.filePath,session);
   else this.drafts.scheduleSave(session);
   this.refreshPanels();
@@ -363,6 +429,7 @@ export default class HtmlAtelier extends Plugin {
   void this.saveData(this.buildPluginData());
   if(langChanged){
    this.translator=createTranslator(resolveLocale(next.ui.language,this.hostLang));
+   for(const {command,prefix,key} of this.commandLabels)command.name=prefix+this.t(key);
    this.settingTab.display();
    this.refreshPanels(true);
    for(const v of this.htmlViews())v.relabelToolbar();
@@ -378,9 +445,10 @@ export default class HtmlAtelier extends Plugin {
   // 网络开关也写进嵌入的 CSP(此前嵌入写死放行,不受开关控制——README 曾以注记兜底,
   // 现已改为遵循设置);已渲染的嵌入随开关重绘
   if(networkChanged){this.rerenderFrames();this.refreshEmbedHosts();}
+  if(next.search.includeHidden!==prev.search.includeHidden)this.refreshPanels();
   if(highlightChanged)for(const v of this.htmlViews())v.applyChangeHighlights();
   if(sourceChanged)for(const v of this.htmlViews())v.reconfigureSourceEditor();
-  if(embeddingsChanged)this.refreshEmbedHosts();
+  if(embeddingsChanged||langChanged)this.refreshEmbedHosts();
   // 开关拨动后存量会话的 draftStatus 不会自愈:关闭期间编辑过的会话停在 disabled,
   // 重新开启后面板继续谎报"备份已关闭",直到下一次编辑(审计 m4)。按新设置重算:
   // 开启时脏会话立即重排备份、干净会话清掉残留草稿回 idle;关闭时统一标 disabled。
@@ -499,9 +567,10 @@ export default class HtmlAtelier extends Plugin {
  }
 
  private async refreshDependentViews(){
-  const paths=[...this.pendingAssets];
-  this.pendingAssets.clear();
-  if(!paths.length)return;
+  if(!this.pendingAssets.size)return;
+  // 先切换到下一批,避免异步读取 CSS 期间的新事件混进当前遍历。
+  const paths=this.pendingAssets;
+  this.pendingAssets=new Set<string>();
   const readCss=async(p:string):Promise<string|null>=>{
    const f=this.app.vault.getAbstractFileByPath(p);
    if(!(f instanceof TFile))return null;
@@ -510,10 +579,10 @@ export default class HtmlAtelier extends Plugin {
   for(const v of this.htmlViews()){
    const session=v.session;
    if(!session||!v.file)continue;
+   const pagePath=v.file.path;
    try{
-    for(const p of paths){
-     if(await isPageDependency(p,session.workingSource,v.file.path,readCss)){v.renderFrame(true);break;}
-    }
+    const affected=await isPageDependency(paths,session.workingSource,pagePath,readCss);
+    if(affected&&v.session===session&&v.file?.path===pagePath)v.renderFrame(true);
    }catch(e){console.error(e);}
   }
  }
@@ -533,7 +602,10 @@ export default class HtmlAtelier extends Plugin {
   this.registerEvent(this.app.workspace.on('active-leaf-change',leaf=>{
    const view=leaf?.view instanceof HtmlFileView?leaf.view:null;
    if(view){
+    // 同一文件多开时,切换到另一个编辑器之前同步已确认的输入。
+    if(this.active&&this.active!==view&&this.active.session===view.session)this.active.flushSourceSync(false);
     this.active=view;
+    (window as unknown as {htmlAtelierSelection?:SelectionInfo|null}).htmlAtelierSelection=view.selected;
     if(this.panelNeeded()&&!this.sidebar.isSuppressed())void this.showPanel(false);
     this.refreshPanels();
     this.prevLeafWasHtml=true;
@@ -582,10 +654,10 @@ export default class HtmlAtelier extends Plugin {
      let changed=false;
      const disk=await this.app.vault.read(file).catch(()=>null);
      if(disk===null){session.markMissing();changed=true;}
-     else changed=session.externalChange(disk)!==null;
+     else changed=this.applyExternalChange(session,disk);
      if(!changed&&session.hasQueuedExternal&&session.operation==='idle'){
       const disk2=await this.app.vault.read(file).catch(()=>null);
-      if(disk2!==null)changed=session.externalChange(disk2)!==null;
+      if(disk2!==null)changed=this.applyExternalChange(session,disk2);
      }
      if(changed){
       for(const v of this.htmlViews())if(v.session===session)v.renderFrame(true);
@@ -605,8 +677,7 @@ export default class HtmlAtelier extends Plugin {
     this.sessions.delete(oldPath);
     this.sessions.set(file.path,session);
     (session as {filePath:string}).filePath=file.path;
-    void this.drafts.flush(session);
-    void this.drafts.storeRef.removeDraft(oldPath);
+    void this.drafts.flush(session,oldPath);
    }
   }));
   this.registerEvent(this.app.vault.on('delete',file=>{
@@ -628,12 +699,13 @@ export default class HtmlAtelier extends Plugin {
     {getFileByPath:(p)=>{const f=this.app.vault.getAbstractFileByPath(p);return f instanceof TFile?f:null;},
      getResourcePath:(f)=>this.app.vault.getResourcePath(f),
      openHtml:(p)=>{void this.app.workspace.openLinkText(p,'',false);},
-     isDirty:(p)=>this.sessions.get(p)?.dirty===true});
+     t:this.t,isDirty:(p)=>this.sessions.get(p)?.dirty===true});
    ctx.addChild(child);
   });
  }
 
  // ---- 命令(F18 §8.2) ----
+ private commandLabels:{command:Command;prefix:string;key:TranslationKey}[]=[];
  private registerCommands(){
   const needView=()=>this.activeHtmlView();
   const needSession=()=>{const v=needView();return v?.session&&v.file?{v,s:v.session,f:v.file}:null;};
@@ -641,29 +713,37 @@ export default class HtmlAtelier extends Plugin {
   // 认为命令永远可用 —— 20 个命令里 0 个真正受限(审计 round4 缺陷 41)。
   // 约定:run(checking) 返回该命令当前是否可用;checking=true 时只判定不执行。
   // 守卫包装在 src/services/commands.ts(抽出以便测试/探针调用同一实现)
-  const cmd=(id:string,name:string,run:(checking:boolean)=>boolean)=>{
-   this.addCommand({id,name,checkCallback:guardCommand(run)});
+  const register=(key:TranslationKey,options:Omit<Command,'name'>)=>{
+   const name=this.t(key);
+   const command=this.addCommand({...options,name});
+   // 保留宿主给命令加的插件名前缀和原 ID,切换语言不重新注册快捷键。
+   if(command&&command.name.endsWith(name)){
+    this.commandLabels.push({command,prefix:command.name.slice(0,-name.length),key});
+   }
   };
-  cmd('save-html','保存当前 HTML',c=>{const x=needSession();if(!x)return false;if(!c)void this.saveFile(x.f,x.s);return true;});
-  cmd('save-as','另存当前 HTML…',c=>{const x=needSession();if(!x)return false;if(!c)this.openSaveAs();return true;});
-  cmd('open-browser','在浏览器打开当前 HTML',c=>{const v=needSession()?needView():null;if(!v)return false;if(!c)v.openCurrentInBrowser();return true;});
-  this.addCommand({id:'show-panel',name:'显示 HTML 侧栏',callback:()=>{void this.showPanel(true);}});
-  cmd('toggle-mode','切换预览 / 编辑',c=>{const v=needView();if(!v)return false;if(!c)v.setMode(v.mode==='edit'?'preview':'edit');return true;});
-  cmd('toggle-source','切换源码模式',c=>{const v=needView();if(!v)return false;if(!c)v.setMode(v.mode==='source'?'preview':'source');return true;});
-  cmd('toggle-split','切换分栏',c=>{const v=needView();if(!v)return false;if(!c)v.setMode(v.mode==='split'?'preview':'split');return true;});
-  cmd('refresh-preview','刷新预览',c=>{const v=needView();if(!v)return false;if(!c)v.renderFrame(true);return true;});
-  cmd('zoom-reset','恢复 100% 缩放',c=>{const v=needView();if(!v)return false;if(!c){v.zoom=100;v.applyViewport();}return true;});
-  cmd('nav-back','后退',c=>{const v=needView();if(!v||!this.nav.canBack(v))return false;if(!c)v.goBack();return true;});
-  cmd('nav-forward','前进',c=>{const v=needView();if(!v||!this.nav.canForward(v))return false;if(!c)v.goForward();return true;});
-  cmd('undo','撤销',c=>{const x=needSession();if(!x||x.s.controller.undoDepth===0)return false;if(!c){try{x.s.undo();this.afterHistoryMove(x.v,x.s);}catch(e){new Notice(e instanceof Error?e.message:String(e));}}return true;});
-  cmd('redo','重做',c=>{const x=needSession();if(!x||x.s.controller.redoDepth===0)return false;if(!c){try{x.s.redo();this.afterHistoryMove(x.v,x.s);}catch(e){new Notice(e instanceof Error?e.message:String(e));}}return true;});
-  this.addCommand({id:'draft-manager',name:'打开草稿管理',callback:()=>{new DraftManagerModal(this.t,this.drafts,path=>{void this.app.workspace.openLinkText(path,'',false);},this.app,()=>this.settings).open();}});
-  cmd('conflict-manager','打开冲突处理',c=>{const x=needSession();if(!x||x.s.contentState!=='conflict')return false;if(!c)this.openConflict();return true;});
-  cmd('copy-page-link','复制当前 HTML 页面链接',c=>{const x=needSession();if(!x)return false;if(!c)this.commandCopyPageLink();return true;});
-  cmd('copy-section-link','复制当前章节链接',c=>{const x=needSession();if(!x)return false;if(!c)this.commandCopySectionLink();return true;});
-  cmd('insert-embed','插入 HTML 嵌入',c=>{const md=this.app.workspace.getActiveViewOfType(MarkdownView);if(!md)return false;if(!c)this.commandInsertEmbed();return true;});
-  cmd('locate-source','定位到源码',c=>{const sel=(window as unknown as {htmlAtelierSelection?:SelectionInfo|null}).htmlAtelierSelection;const x=needSession();if(!x||sel?.offset===undefined)return false;if(!c)this.activeHtmlView()?.locateInSource(sel.offset);return true;});
-  this.addCommand({id:'disable-sidebar-auto',name:'关闭全部侧栏自动行为',callback:()=>{
+  const cmd=(id:string,key:TranslationKey,run:(checking:boolean)=>boolean)=>{
+   register(key,{id,checkCallback:guardCommand(run)});
+  };
+  cmd('save-html','cmdSaveHtml',c=>{const x=needSession();if(!x)return false;if(!c)void this.saveFile(x.f,x.s);return true;});
+  cmd('save-as','menuSaveAs',c=>{const x=needSession();if(!x)return false;if(!c)this.openSaveAs();return true;});
+  cmd('open-browser','menuOpenBrowserCurrent',c=>{const v=needSession()?needView():null;if(!v)return false;if(!c)v.openCurrentInBrowser();return true;});
+  register('cmdShowPanel',{id:'show-panel',callback:()=>{void this.showPanel(true);}});
+  cmd('toggle-mode','cmdToggleMode',c=>{const v=needView();if(!v)return false;if(!c)v.setMode(v.mode==='edit'?'preview':'edit');return true;});
+  cmd('toggle-source','cmdToggleSource',c=>{const v=needView();if(!v)return false;if(!c)v.setMode(v.mode==='source'?'preview':'source');return true;});
+  cmd('toggle-split','cmdToggleSplit',c=>{const v=needView();if(!v)return false;if(!c)v.setMode(v.mode==='split'?'preview':'split');return true;});
+  cmd('refresh-preview','tbRefresh',c=>{const v=needView();if(!v)return false;if(!c)v.renderFrame(true);return true;});
+  cmd('zoom-reset','tbZoomReset',c=>{const v=needView();if(!v)return false;if(!c){v.zoom=100;v.applyViewport();}return true;});
+  cmd('nav-back','tbBack',c=>{const v=needView();if(!v||!this.nav.canBack(v))return false;if(!c)v.goBack();return true;});
+  cmd('nav-forward','tbForward',c=>{const v=needView();if(!v||!this.nav.canForward(v))return false;if(!c)v.goForward();return true;});
+  cmd('undo','panelUndo',c=>this.moveHistory('undo',c));
+  cmd('redo','panelRedo',c=>this.moveHistory('redo',c));
+  register('menuDraftManager',{id:'draft-manager',callback:()=>{new DraftManagerModal(this.t,this.drafts,path=>{void this.app.workspace.openLinkText(path,'',false);},this.app,()=>this.settings).open();}});
+  cmd('conflict-manager','menuConflict',c=>{const x=needSession();if(!x||x.s.contentState!=='conflict')return false;if(!c)this.openConflict();return true;});
+  cmd('copy-page-link','menuCopyPageLink',c=>{const x=needSession();if(!x)return false;if(!c)this.commandCopyPageLink();return true;});
+  cmd('copy-section-link','menuCopySectionLink',c=>{const x=needSession();if(!x)return false;if(!c)this.commandCopySectionLink();return true;});
+  cmd('insert-embed','commandInsertEmbed',c=>{const md=this.app.workspace.getActiveViewOfType(MarkdownView);if(!md)return false;if(!c)this.commandInsertEmbed();return true;});
+  cmd('locate-source','sourceLocateSource',c=>{const sel=(window as unknown as {htmlAtelierSelection?:SelectionInfo|null}).htmlAtelierSelection;const x=needSession();if(!x||sel?.offset===undefined)return false;if(!c)this.activeHtmlView()?.locateInSource(sel.offset);return true;});
+  register('menuDisableSidebar',{id:'disable-sidebar-auto',callback:()=>{
    const patch=this.sidebar.disableAllActions();
    this.settings={...this.settings,...patch};
    void this.saveData(this.buildPluginData());
@@ -697,53 +777,63 @@ export default class HtmlAtelier extends Plugin {
  private openSaveAs(){
   const v=this.activeHtmlView();
   if(!v?.file||!v.session)return;
-  new SaveAsModal(this.t,v.file,v.session.workingSource,()=>this.settings,this.saveAs,created=>{
+  const source=v.sourceForCopy();
+  if(source===null)return;
+  new SaveAsModal(this.t,v.file,source,()=>this.settings,this.saveAs,created=>{
    void this.app.workspace.openLinkText(created.path,'',false);
   },this.app).open();
  }
 
- private openConflict(){
-  const v=this.activeHtmlView();
-  if(!v?.file||!v.session||v.session.contentState!=='conflict')return;
-  new ConflictModal(this.t,v.file,v.session,this.merge,()=>{v.renderFrame(true);this.refreshPanels();},
-   ()=>this.commitMerged(v),()=>this.adoptDiskFor(v),this.app).open();
+ private refreshSession(session:DocumentSession){
+  for(const view of this.htmlViews())if(view.session===session)view.renderFrame(true);
+  this.refreshPanels(true);
  }
 
- // 合并结果落盘:先备份草稿,再写 vault,最后如实返回结果。
- // 顺序很关键——先草稿后写盘,保证"已解决的合并"在任何失败下都还能恢复(审计 round4 BUG 5)。
- private async commitMerged(v:HtmlFileView):Promise<'written'|'conflict'|'missing'|'io-error'>{
-  if(!v.file||!v.session)return 'io-error';
-  await this.drafts.flush(v.session).catch(()=>{});
-  const ok=await this.saveFile(v.file,v.session,true);
-  if(ok)return 'written';
-  const state=v.session.contentState;
-  if(state==='conflict')return 'conflict';
-  if(state==='missing')return 'missing';
+ private openConflict(){
+  const v=this.activeHtmlView();
+  if(!v?.file||!v.session||v.session.contentState!=='conflict'||!this.flushSessionSources(v.session))return;
+  // 对话框存活期间同一个 leaf 可以改开别的文件。始终绑定最初比较的文件与会话。
+  const {file,session}=v;
+  new ConflictModal(this.t,file,session,this.merge,()=>this.refreshSession(session),
+   ()=>this.commitMerged(file,session),()=>this.adoptDiskFor(file,session),this.app,
+   ()=>this.sessions.get(file.path)===session&&this.flushSessionSources(session)).open();
+ }
+
+ private async commitMerged(file:TFile,session:DocumentSession):Promise<'written'|'conflict'|'missing'|'io-error'>{
+  // 选择全部磁盘内容时合并稿已经在盘上,不应再写一次或误报写入失败。
+  if(!session.dirty){
+   if(!await this.drafts.clearDraft(file.path,session))new Notice(this.t('noticeDraftCleanupFailed'),8000);
+   return 'written';
+  }
+  // 同步所有编辑器后再等待异步备份,否则期间的输入会基于合并前的旧文本。
+  this.refreshSession(session);
+  const revision=session.revision;
+  await this.drafts.flush(session);
+  if(session.draftStatus==='failed')new Notice(this.t('noticeDraftPersistFailed'),8000);
+  if(session.revision!==revision||this.htmlViews().some(v=>v.session===session&&v.hasPendingSource()))return 'io-error';
+  if(await this.saveFile(file,session,true))return 'written';
+  if(session.contentState==='conflict')return 'conflict';
+  if(session.contentState==='missing')return 'missing';
   return 'io-error';
  }
 
- // 采用磁盘版本("使用磁盘版本(放弃草稿)")。必须:
- // 1) 捕获 adoptRemote 的抛错(会话忙时它会抛),否则弹窗卡住且用户毫无提示;
- // 2) 真的删掉被放弃的草稿,否则下次打开会作为冲突复活(审计 round4 BUG 8)。
- private async adoptDiskFor(v:HtmlFileView):Promise<boolean>{
-  if(!v.file||!v.session){new Notice(this.t('panelNoActiveHtml'));return false;}
-  const disk=await this.readOrNull(v.file);
-  if(disk===null){
-   // 文件已不在:无法采用磁盘版本。此时**故意保留草稿**——它是用户唯一的副本,
-   // 删掉等于把还能救的内容彻底丢掉(与探测脚本"点了放弃就该删"的期望不同,以安全为先)。
-   new Notice(this.t('conflictDiskMissing'),8000);
+ private async adoptDiskFor(file:TFile,session:DocumentSession):Promise<boolean>{
+  if(!this.flushSessionSources(session))return false;
+  const revision=session.revision;
+  const disk=await this.readOrNull(file);
+  if(disk===null){new Notice(this.t('conflictDiskMissing'),8000);return false;}
+  if(!this.flushSessionSources(session)||session.revision!==revision||this.sessions.get(file.path)!==session){
+   new Notice(this.t('conflictExpired'));
    return false;
   }
-  try{
-   v.session.adoptRemote(disk);
-  }catch(e){
-   new Notice(e instanceof Error?e.message:String(e),7000);
+  try{session.adoptRemote(disk);}
+  catch(e){new Notice(e instanceof Error?e.message:String(e),7000);return false;}
+  this.refreshSession(session);
+  if(!await this.drafts.clearDraft(file.path,session)){
+   new Notice(this.t('noticeDraftCleanupFailed'),8000);
    return false;
   }
-  await this.drafts.clearDraft(v.file.path,v.session).catch(()=>{});
-  v.renderFrame(true);
-  this.refreshPanels();
-  new Notice(this.t('statusClean'));
+  if(!session.dirty)new Notice(this.t('statusClean'));
   return true;
  }
 
@@ -756,8 +846,7 @@ export default class HtmlAtelier extends Plugin {
 
  private adoptRemote(){
   const v=this.activeHtmlView();
-  if(!v)return;
-  void this.adoptDiskFor(v);
+  if(v?.file&&v.session)void this.adoptDiskFor(v.file,v.session);
  }
 
  private async migrateV1Drafts(legacy:LegacyStored['drafts']){

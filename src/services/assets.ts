@@ -131,21 +131,23 @@ export function pageReferences(index:SourceIndex,pageDir:string):string[] {
  return [...out];
 }
 
-// 判断 modifiedPath 是否是某个页面的依赖:直接引用,或经 CSS 传递引用。
+// 判断一批变化中是否有页面依赖:每页只解析一次,共用一次 CSS 遍历。
 // 深度上限 5、visited 防环(设计 §7.4),读取失败即视为无依赖。
 // `.css` 后缀比较不区分大小写:Windows 上 `A.CSS` 是合法文件名,只认小写会让
 // 被引用的样式表变化静默不刷新(审计 round4 BUG 16)。
 const isCssPath=(p:string)=>/\.css$/i.test(p);
 
-export async function isPageDependency(modifiedPath:string,pageSource:string,pagePath:string,
+export async function isPageDependency(modified:string|ReadonlySet<string>,pageSource:string,pagePath:string,
  readCss:(path:string)=>Promise<string|null>):Promise<boolean> {
+ const paths=typeof modified==='string'?new Set([modified]):modified;
+ if(!paths.size)return false;
  const pageDir=dirOf(pagePath);
  const refs=pageReferences(new SourceIndex(pageSource),pageDir);
- if(refs.includes(modifiedPath))return true;
+ if(refs.some(p=>paths.has(p)))return true;
  const queue:Array<[string,number]>=refs.filter(isCssPath).map(p=>[p,0] as [string,number]);
  const seen=new Set<string>();
- while(queue.length){
-  const [cssPath,depth]=queue.shift()!;
+ for(let i=0;i<queue.length;i++){
+  const [cssPath,depth]=queue[i];
   if(seen.has(cssPath)||depth>5)continue;
   seen.add(cssPath);
   const text=await readCss(cssPath);
@@ -155,7 +157,7 @@ export async function isPageDependency(modifiedPath:string,pageSource:string,pag
    const kind=classifyRef(ref);
    if(kind!=='relative'&&kind!=='vault-root')continue;
    const p=resolveVaultRef(dir,ref);
-   if(p===modifiedPath)return true;
+   if(paths.has(p))return true;
    if(isCssPath(p))queue.push([p,depth+1]);
   }
  }

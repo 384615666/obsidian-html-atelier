@@ -1,4 +1,6 @@
 import {build} from 'esbuild';
+import {checkWorkbench} from './workbench-check.mjs';
+import {checkSourceEditor} from './source-editor-check.mjs';
 import {chromium} from 'playwright-core';
 import {writeFile,readFile,mkdir} from 'node:fs/promises';
 import {resolve} from 'node:path';
@@ -34,6 +36,7 @@ try{
  // 设置改回"视图内":工具栏回到文件视图,面板不再有(设置必须真的生效)
  const tbView=await page.evaluate(()=>{const p=window.harness.plugin;p.applySettings({...p.settings,editor:{...p.settings.editor,toolbarPlacement:'view'}});
   return {inView:!!document.querySelector('.html-atelier-view .html-atelier-toolbar'),inPanel:!!document.querySelector('.html-atelier-panel .html-atelier-toolbar')};});
+ assert.equal(await page.locator('.html-atelier-view .html-atelier-toolbar button[title]').count(),0,'视图内的工具栏也不能双重提示');
  assert.deepEqual(tbView,{inView:true,inPanel:false},'切到 view 后工具栏位置不对: '+JSON.stringify(tbView));
  await page.evaluate(()=>{const p=window.harness.plugin;p.applySettings({...p.settings,editor:{...p.settings.editor,toolbarPlacement:'sidebar'}});});
  const tbBackSide=await page.evaluate(()=>({inView:!!document.querySelector('.html-atelier-view .html-atelier-toolbar'),inPanel:!!document.querySelector('.html-atelier-panel .html-atelier-toolbar')}));
@@ -644,6 +647,8 @@ try{
  assert.equal(deferredViews.throw,undefined,'延迟占位视图让加载路径抛出异常: '+JSON.stringify(deferredViews));
  assert.equal(deferredViews.activeIsRealView,true,'activeHtmlView 把延迟占位对象当成了活动视图: '+JSON.stringify(deferredViews));
  assert.equal(deferredViews.rendered,true,'后台延迟标签存在时当前文件显示为加载失败: '+JSON.stringify(deferredViews));
+ await checkSourceEditor(page);
+ await checkWorkbench(page);
  assert.deepEqual(errors,[]);
  console.log('Browser checks passed: sidebar opening, isolated preview, modes UI, selection, live editing, restore, undo, save, external conflict, save-as draft, v2 draft recovery, adopt-remote, shared sessions, narrow sidebar, settings-actually-work (revision gate, change highlights, language hot-switch, dead key removed).');
 }finally{await browser.close();}
