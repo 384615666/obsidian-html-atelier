@@ -134,9 +134,10 @@ export class HtmlPanelView extends ItemView {
   // 大小写开关:此前是一个没有说明文字的裸复选框。改成 "Aa" 小标签,
   // 真正的 checkbox 铺满标签(透明),所以点击与键盘焦点都落在原生控件上。
   this.searchCase=searchWrap.createEl('input',{attr:{type:'checkbox','aria-label':t('searchCase')}});
-  const caseLabel=searchWrap.createEl('label',{cls:'html-atelier-caselabel',attr:{'title':t('searchCase')},text:'Aa'});
+  // Obsidian 会用 aria-label 显示提示,外层 label 的 title 会再弹出系统气泡。
+  const caseLabel=searchWrap.createEl('label',{cls:'html-atelier-caselabel',text:'Aa'});
   caseLabel.prepend(this.searchCase);
-  this.replaceToggle=searchWrap.createEl('button',{cls:'html-atelier-replacetoggle',attr:{type:'button',title:t('panelToggleReplace'),'aria-label':t('panelToggleReplace'),'aria-expanded':'false'}});
+  this.replaceToggle=searchWrap.createEl('button',{cls:'html-atelier-replacetoggle',attr:{type:'button','aria-label':t('panelToggleReplace'),'aria-expanded':'false'}});
   setIcon(this.replaceToggle,'replace');
   this.replaceToggle.addEventListener('click',()=>{
    this.replaceWrap.hidden=!this.replaceWrap.hidden;
@@ -164,10 +165,10 @@ export class HtmlPanelView extends ItemView {
   this.statusFile=statusInfo.createDiv({cls:'html-atelier-statusfile',attr:{'aria-live':'polite'}});
   this.statusDraft=statusInfo.createDiv({cls:'html-atelier-statusdraft',attr:{'aria-live':'polite'}});
   const actions=statusbar.createDiv({cls:'html-atelier-statusactions'});
-  this.undoBtn=actions.createEl('button',{attr:{'type':'button','aria-label':t('panelUndo'),title:t('panelUndo')}});
+  this.undoBtn=actions.createEl('button',{attr:{'type':'button','aria-label':t('panelUndo')}});
   const undoIcon=this.undoBtn.createSpan();setIcon(undoIcon,'undo-2');
   this.undoBtn.addEventListener('click',()=>this.callbacks.undo());
-  this.redoBtn=actions.createEl('button',{attr:{'type':'button','aria-label':t('panelRedo'),title:t('panelRedo')}});
+  this.redoBtn=actions.createEl('button',{attr:{'type':'button','aria-label':t('panelRedo')}});
   const redoIcon=this.redoBtn.createSpan();setIcon(redoIcon,'redo-2');
   this.redoBtn.addEventListener('click',()=>this.callbacks.redo());
   this.saveBtn=actions.createEl('button',{cls:'html-atelier-savebtn',attr:{'type':'button'}});
@@ -212,17 +213,15 @@ export class HtmlPanelView extends ItemView {
   if(!this.content)return;
   const t=this.callbacks.t;
   for(const [button,key] of [[this.undoBtn,'panelUndo'],[this.redoBtn,'panelRedo']] as const){
-   button.setAttribute('aria-label',t(key));button.title=t(key);
+   button.setAttribute('aria-label',t(key));
   }
   this.searchBox.setAttribute('aria-label',t('searchLabel'));
   this.replaceBox.setAttribute('aria-label',t('searchReplace'));
   this.searchCase.setAttribute('aria-label',t('searchCase'));
-  if(this.searchCase.parentElement)this.searchCase.parentElement.title=t('searchCase');
   this.buildTabs();
   this.searchBox.placeholder=this.callbacks.t('searchPlaceholder');
   this.replaceBox.placeholder=this.callbacks.t('searchReplace');
   this.replaceToggle.setAttribute('aria-label',this.callbacks.t('panelToggleReplace'));
-  this.replaceToggle.title=this.callbacks.t('panelToggleReplace');
   this.replaceAllBtn.setText(this.callbacks.t('searchReplaceAll'));
   this.toolbar?.relabel(this.callbacks.t);
   this.refresh(true);
@@ -238,7 +237,7 @@ export class HtmlPanelView extends ItemView {
   this.tabsEl.empty();
   for(const key of TAB_KEYS){
    const label={edit:t('tabEdit'),outline:t('tabOutline'),changes:t('tabChanges'),resources:t('tabResources')}[key];
-   const b=this.tabsEl.createEl('button',{attr:{'type':'button',title:label,'aria-label':label}});
+   const b=this.tabsEl.createEl('button',{attr:{'type':'button','aria-label':label}});
    const icon=b.createSpan({attr:{'aria-hidden':'true'}});setIcon(icon,{edit:'sliders-horizontal',outline:'list-tree',changes:'git-compare-arrows',resources:'layers'}[key]);
    b.createSpan({cls:'html-atelier-tablabel',text:label});
    b.addEventListener('click',()=>this.setTab(key));

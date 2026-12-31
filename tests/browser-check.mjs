@@ -35,6 +35,7 @@ try{
  // 设置改回"视图内":工具栏回到文件视图,面板不再有(设置必须真的生效)
  const tbView=await page.evaluate(()=>{const p=window.harness.plugin;p.applySettings({...p.settings,editor:{...p.settings.editor,toolbarPlacement:'view'}});
   return {inView:!!document.querySelector('.html-atelier-view .html-atelier-toolbar'),inPanel:!!document.querySelector('.html-atelier-panel .html-atelier-toolbar')};});
+ assert.equal(await page.locator('.html-atelier-view .html-atelier-toolbar button[title]').count(),0,'视图内的工具栏也不能双重提示');
  assert.deepEqual(tbView,{inView:true,inPanel:false},'切到 view 后工具栏位置不对: '+JSON.stringify(tbView));
  await page.evaluate(()=>{const p=window.harness.plugin;p.applySettings({...p.settings,editor:{...p.settings.editor,toolbarPlacement:'sidebar'}});});
  const tbBackSide=await page.evaluate(()=>({inView:!!document.querySelector('.html-atelier-view .html-atelier-toolbar'),inPanel:!!document.querySelector('.html-atelier-panel .html-atelier-toolbar')}));
