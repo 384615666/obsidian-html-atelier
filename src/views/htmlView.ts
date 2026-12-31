@@ -1,6 +1,8 @@
 import {FileView, Menu, Notice, TFile, WorkspaceLeaf} from 'obsidian';
 type ViewStateResultLike=Parameters<FileView['setState']>[1];
 import {ViewToolbar,ToolbarTarget,ToolbarMode,showMenuAt} from './toolbar';
+import {pickedFileRef} from '../services/saveAsPlan';
+import {WidthModal} from './modals';
 import {SourceEditor} from './sourceEditor';
 import {renderSelectionBoxes} from './selectionOverlay';
 import {previewText} from './previewText';
@@ -8,7 +10,7 @@ import {DocumentSession} from '../core/session';
 import {TextPatch,PatchError} from '../core/patch';
 import {parseDocument,makePreview,markerRegex,DocumentModel} from '../model';
 import {SourceIndex,SourceNode} from '../parsing/sourceIndex';
-import {buildTextMap,TextContainer} from '../parsing/textMap';
+import {alignValueToSlice,buildTextMap,type SourceRange,TextContainer} from '../parsing/textMap';
 import {escapeAttrValue} from '../parsing/escape';
 import {debugLog} from '../services/debug';
 import {inlineLocalStylesheets} from '../services/cssInline';
@@ -55,7 +57,7 @@ export interface ViewCallbacks {
  onViewStateChanged:()=>void;
 }
 
-const OVERLAY_CSS='html-atelier-selection-layer{all:initial;position:fixed;inset:0;pointer-events:none;z-index:2147483647}html-atelier-selection-box{position:fixed;pointer-events:none;box-sizing:border-box;left:var(--html-atelier-x);top:var(--html-atelier-y);width:var(--html-atelier-w);height:var(--html-atelier-h);border:var(--html-atelier-border);border-radius:2px}';
+const OVERLAY_CSS='html-atelier-selection-layer{all:initial;position:fixed;inset:0;pointer-events:none;z-index:2147483647}html-atelier-selection-box{position:fixed;pointer-events:none;box-sizing:border-box;left:var(--html-atelier-x);top:var(--html-atelier-y);width:var(--html-atelier-w);height:var(--html-atelier-h);border:var(--html-atelier-border);border-radius:2px}html-atelier-selection-box[data-match]{background:rgba(255,185,22,.32)}';
 // 编辑模式下的空块占位:完全空的 <p></p> 高度为 0,用户在预览里看不到也点不到
 // (审计复检 §3.23 M11)。只在编辑/分栏模式启用,不改预览的还原度。
 const EMPTY_SLOT_CSS='p:empty,li:empty,div:empty,td:empty,th:empty{min-height:1.2em}';
@@ -153,7 +155,7 @@ export class HtmlFileView extends FileView {
    mode:()=>this.mode,
    setMode:(m:ToolbarMode)=>this.setMode(m),
    refreshPreview:()=>this.renderFrame(true),
-   canSave:()=>!!this.session&&(this.session.dirty||this.hasPendingSource())&&this.session.operation==='idle'&&this.session.contentState!=='conflict',
+   canSave:()=>!!this.session&&(this.session.dirty||this.hasPendingSource())&&this.session.operation==='idle'&&this.session.contentState!=='conflict'&&this.session.contentState!=='missing',
    save:()=>{if(this.file&&this.session)void this.callbacks.save(this.file,this.session);},
    widthMenu:(a:HTMLElement)=>this.showWidthMenu(a),
    zoomMenu:(a:HTMLElement)=>this.showZoomMenu(a),
@@ -199,6 +201,7 @@ export class HtmlFileView extends FileView {
    this.detachSource();
   }
   this.session=null;
+  this.matchRanges=[];
   this.selected=null;
   try{
    const s=await this.callbacks.getSession(file);
@@ -332,14 +335,13 @@ export class HtmlFileView extends FileView {
  showWidthMenu(anchor:HTMLElement){
   const t=this.callbacks.t;
   const menu=new Menu();
-  const set=(w:number|'auto',label:string)=>menu.addItem(i=>{i.setTitle(label).onClick(()=>{this.width=w;this.applyViewport();this.pushNav();});});
+  const set=(w:number|'auto',label:string)=>menu.addItem(i=>{i.setTitle(label).setChecked(this.width===w).onClick(()=>{this.width=w;this.applyViewport();this.pushNav();});});
   set('auto',t('widthAuto'));set(1440,t('widthDesktop'));set(768,t('widthTablet'));set(390,t('widthMobile'));
   menu.addSeparator();
   menu.addItem(i=>i.setTitle(t('widthCustom')).onClick(()=>{
-   const v=window.prompt(this.callbacks.t('widthCustom'),String(this.width==='auto'?1280:this.width));
-   if(v===null)return;
-   const n=Math.round(Math.min(3840,Math.max(240,Number(v)||0)));
-   if(n){this.width=n;this.applyViewport();this.pushNav();}
+   new WidthModal(this.app,t,this.width==='auto'?1280:this.width,width=>{
+    this.width=width;this.applyViewport();this.pushNav();
+   }).open();
   }));
   showMenuAt(menu,anchor);
  }
@@ -347,7 +349,7 @@ export class HtmlFileView extends FileView {
  showZoomMenu(anchor:HTMLElement){
   const menu=new Menu();
   for(const z of [25,50,75,100,125,150,200]){
-   menu.addItem(i=>i.setTitle(`${z}%`).onClick(()=>{this.zoom=z;this.applyViewport();this.pushNav();}));
+   menu.addItem(i=>i.setTitle(`${z}%`).setChecked(this.zoom===z).onClick(()=>{this.zoom=z;this.applyViewport();this.pushNav();}));
   }
   menu.addSeparator();
   menu.addItem(i=>i.setTitle(this.callbacks.t('tbZoomReset')).onClick(()=>{this.zoom=100;this.applyViewport();this.pushNav();}));
@@ -365,7 +367,7 @@ export class HtmlFileView extends FileView {
   menu.addItem(i=>i.setTitle(t('menuCopyEmbed')).onClick(()=>this.pluginEvent('copy-embed')));
   menu.addSeparator();
   menu.addItem(i=>i.setTitle(t('menuDraftManager')).onClick(()=>this.pluginEvent('draft-manager')));
-  menu.addItem(i=>i.setTitle(t('menuConflict')).onClick(()=>this.pluginEvent('conflict')));
+  menu.addItem(i=>i.setTitle(t('menuConflict')).setDisabled(this.session?.contentState!=='conflict').onClick(()=>this.pluginEvent('conflict')));
   showMenuAt(menu,anchor);
  }
 
@@ -505,11 +507,54 @@ export class HtmlFileView extends FileView {
   else if(this.mode==='preview')this.setMode('edit');
  }
 
+ // 命中范围从原始 HTML 映射到解码后的文字节点,不在页面中插入标记。
+ private matchRanges:Range[]=[];
+ clearMatch(){
+  if(!this.matchRanges.length)return;
+  this.matchRanges=[];
+  this.drawSelection();
+ }
+
+ revealMatch(ranges:SourceRange[]){
+  if(!this.session||!ranges.length)return;
+  this.prepareLocate();
+  const source=this.session.source;
+  const segments=this.currentModel().segments;
+  const found:Range[]=[];
+  let firstId:string|undefined;
+  for(const {srcStart,srcEnd} of ranges){
+   const seg=segments.find(s=>srcStart>=s.start&&srcEnd<=s.end);
+   const node=seg&&this.textNodes.get(seg.id);
+   if(!seg||!node||node.data!==seg.text)continue;
+   const map=alignValueToSlice(seg.text,source.slice(seg.start,seg.end));
+   if(!map)continue;
+   const a=map.findIndex(([start])=>start===srcStart-seg.start);
+   let b=map.length;
+   while(b>0&&map[b-1][1]!==srcEnd-seg.start)b--;
+   if(a<0||b<=a)continue;
+   const range=node.ownerDocument.createRange();
+   range.setStart(node,a);range.setEnd(node,b);
+   if(!range.getClientRects().length)continue;
+   firstId??=seg.id;
+   found.push(range);
+  }
+  this.clearMatch();
+  if(!firstId){this.locateInSource(ranges[0].srcStart);return;}
+  this.selectText(firstId);
+  this.matchRanges=found;
+  const first=found[0],win=first.startContainer.ownerDocument?.defaultView;
+  win?.getSelection()?.removeAllRanges();
+  const rect=first.getBoundingClientRect();
+  if(win&&(rect.top<0||rect.bottom>win.innerHeight))win.scrollBy(0,rect.top-win.innerHeight/2);
+  this.drawSelection();
+ }
+
  // 搜索命中 → 在预览里选中那段文字,与点击预览文字走同一条选择路径
  // (视图 selected、侧栏表单、撤销分组键都以它为准)。
  selectText(segmentId:string){
   if(!this.session)return;
   this.prepareLocate();
+  this.matchRanges=[];
   this.selected={kind:'text',segmentId};
   this.describeSelection();
   // 大纲定位留下的悬停(locateLogical)优先级高于选中,不清掉就看不到选中框
@@ -525,6 +570,7 @@ export class HtmlFileView extends FileView {
   void lEnd;
   if(!this.session)return false;
   this.prepareLocate();
+  this.clearMatch();
   const {index,map}=this.currentTextMap();
   const c=map[containerIndex];
   if(!c||!c.map.length)return false;
@@ -613,6 +659,7 @@ export class HtmlFileView extends FileView {
   }
   this.applyViewport();
   this.textNodes.clear();
+  this.matchRanges=[];
    const re=markerRegex(this.nonce);
    const walker=doc.createTreeWalker(doc,128);
    let comment:Node|null;
@@ -740,6 +787,7 @@ export class HtmlFileView extends FileView {
   // 预览尺寸变了(切分栏、拖侧栏、换宽度预设)页面会重排,框要按新布局重画,不然停在旧位置
   doc.defaultView?.addEventListener('resize',()=>this.drawSelection());
   doc.addEventListener('click',event=>{
+   this.clearMatch();
    const target=event.target as Element;
    const anchorEl=target.closest('a');
    const st=this.callbacks.settings();
@@ -842,6 +890,10 @@ export class HtmlFileView extends FileView {
   const id=editing?(this.hovered??(this.selected?.kind==='text'?this.selected.segmentId:null)):null;
   const node=id?this.textNodes.get(id):undefined;
   let rects:Iterable<DOMRect>=[];
+  if(editing&&!this.hovered&&this.matchRanges.length){
+   renderSelectionBoxes(this.overlay,this.matchRanges.flatMap(r=>[...r.getClientRects()]),true,true);
+   return;
+  }
   if(node){
    const range=node.ownerDocument.createRange();
    range.selectNodeContents(node);
@@ -869,6 +921,7 @@ export class HtmlFileView extends FileView {
   // 脚本模式帧跨源,没有可原地更新的文本节点:内容变化(源码编辑/撤销/替换)
   // 只能重建预览,否则预览永远停在旧内容
   if(this.callbacks.settings().preview.allowScripts){this.renderFrame(false);return;}
+  this.matchRanges=[];
   const text=previewText(this.session,'workingSource');
   for(const [id,node] of this.textNodes){
    const value=text.get(id)??'';
@@ -907,7 +960,7 @@ export class HtmlFileView extends FileView {
    console.error(e);
    return false;
   }
-  this.afterEdit(kind==='source');
+  this.afterEdit(kind==='source'||kind==='attribute'||kind==='image'||kind==='structure');
   return true;
  }
 
@@ -1161,18 +1214,20 @@ export class HtmlFileView extends FileView {
  // 链接/图片选择(F08/F15)
  // F07:失效本地链接重新选择目标(草稿级修改,可撤销)
  private relinkLink(anchorEl:Element,href:string){
+  const session=this.session;
+  if(!session||!this.file||!this.flushSourceSync())return;
+  const target=this.sourceElementAt(anchorEl,'a')?.attrs.find(a=>a.name==='href');
+  if(!target||target.value!==href)return;
+  const revision=session.revision;
   void import('./modals').then(({RelinkModal})=>{
-   new RelinkModal(this.app,(file)=>{
-    const index=this.currentIndex();
-    const el=index.nodes.find((n):n is Extract<SourceNode,{kind:'element'}>=>n.kind==='element'&&n.tag==='a'&&n.start>=0);
-    const target=el?el.attrs.find((a:{name:string})=>a.name==='href'):null;
-    if(!target){new Notice(this.callbacks.t('noticeSaveFailed'));return;}
-    // 重链接必须按原引号转义新路径:路径里出现引号/& 时原样写入会截断属性
-    const quote=target.quote;
-    const next=file.path+resolvedFragmentOf(href);
-    this.applyPatches([{start:target.valueStart,end:target.valueEnd,expected:target.value,
-     replacement:escapeAttrValue(next,quote)}],'attribute','relink');
-    new Notice(this.callbacks.t('noticeCopied'));
+   new RelinkModal(this.app,file=>{
+    if(this.session!==session||!this.flushSourceSync()||session.revision!==revision){
+     new Notice(this.callbacks.t('noticePatchRejected'));return;
+    }
+    const next=pickedFileRef(session.filePath,file.path)+resolvedFragmentOf(href);
+    const start=target.valueStart,end=target.valueEnd;
+    this.applyPatches([{start,end,expected:session.source.slice(start,end),
+     replacement:escapeAttrValue(next,target.quote)}],'attribute','relink');
    }).open();
   });
  }

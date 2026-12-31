@@ -2,7 +2,9 @@ import {ItemView, Notice, WorkspaceLeaf, setIcon} from 'obsidian';
 import {DocumentSession} from '../core/session';
 import {parseDocument,alignSegments} from '../model';
 import {SourceIndex} from '../parsing/sourceIndex';
-import {buildTextMap,replaceLogical,rangesForLogical,TextContainer} from '../parsing/textMap';
+import {pickedFileRef} from '../services/saveAsPlan';
+import {excerpt,findText,planReplacements,type SearchHit} from './search';
+import {buildTextMap,replaceLogical,type SourceRange,TextContainer} from '../parsing/textMap';
 import {planParagraphEdit,containerIndexForOffset,containerForOffset} from '../parsing/paragraphEdit';
 import {escapeAttrValue,escapeText} from '../parsing/escape';
 import {SelectionInfo} from './selectionTypes';
@@ -11,16 +13,13 @@ import {debugLog} from '../services/debug';
 import {collectPageLinks,anchorRangesForKey,firstSegmentIds,linkKeyOf} from '../services/linkIndex';
 import type {ResolvedLink} from '../services/links';
 import type {AtelierSettings} from '../settings/schema';
-import type {Translator} from '../i18n';
+import {resolveLocale,type Translator} from '../i18n';
 
 // HTML 专属侧栏(F08/F09/F10/F11/F17/F26,§4.2):
 // 工具栏(后退/前进/模式/刷新/宽度/缩放/更多)→ 文件名 → 搜索 → 编辑/大纲/修改/资源
 // → 内容 → 状态与保存。所有修改入口进入同一 DocumentSession。
 // editor.toolbarPlacement='sidebar' 时,工具栏只在这里存在,作用于**当前活动的
 // HTML 视图**(与面板的其它控件一致)。
-
-// 属性暴露信息:ElemNode.attrs 的元素结构(值区间用于原地改值,name 区间用于补值)
-type AttrInfo={name:string; value:string; start:number; end:number; valueStart:number; valueEnd:number; quote:'"'|"'"|''; hasEqual:boolean};
 
 export const HTML_PANEL='html-atelier-panel';
 
@@ -66,7 +65,9 @@ export interface PanelCallbacks {
  conflictOpen():void;
  adoptRemote():void;
  exportDraftAsCopy():void;
- searchAll(q:string,caseSensitive:boolean,includeHidden:boolean):SearchHit[];
+ flushSource():boolean;
+ revealMatch(ranges:SourceRange[]):void;
+ clearMatch():void;
  // 链接区(资源标签,2026-10-31):反链来自 resolvedLinks 反演,出链用宿主同一解析器。
  // sourcePath 由面板显式传入:相对链接必须按**本会话文件**的目录解析,取活动视图
  // 会在多 HTML 视图时解析到别的文件下面(审计 round1)
@@ -74,8 +75,6 @@ export interface PanelCallbacks {
  resolvePageLink(href:string,sourcePath:string):ResolvedLink;
  openResolvedLink(resolved:ResolvedLink):void;
 }
-
-export interface SearchHit {containerIndex:number; start:number; end:number; preview:string; path:string; hidden:boolean}
 
 export class HtmlPanelView extends ItemView {
  private fileLabel!:HTMLElement;
@@ -119,6 +118,7 @@ export class HtmlPanelView extends ItemView {
   this.tab=this.callbacks.settings().sidebar.defaultTab;
   const root=this.contentEl;
   root.empty();
+  root.lang=this.language();
   root.addClass('html-atelier-panel');
   this.fileLabel=root.createDiv({cls:'html-atelier-file'});
   const fileIcon=this.fileLabel.createSpan({cls:'html-atelier-fileicon',attr:{'aria-hidden':'true'}});setIcon(fileIcon,'file-code-2');
@@ -146,7 +146,13 @@ export class HtmlPanelView extends ItemView {
   });
   const syncCase=()=>caseLabel.toggleClass('html-atelier-caselabel-on',this.searchCase.checked);
   syncCase();
-  this.searchBox.addEventListener('input',()=>this.runSearchDebounced());
+  this.searchBox.addEventListener('input',e=>{if(!(e as InputEvent).isComposing)this.runSearchDebounced();});
+  this.searchBox.addEventListener('compositionend',()=>this.runSearchDebounced());
+  this.searchBox.addEventListener('keydown',e=>{
+   if(e.isComposing||this.composing)return;
+   if(e.key==='Enter'){e.preventDefault();this.moveMatch(e.shiftKey?-1:1);}
+   if(e.key==='Escape'){e.preventDefault();this.searchBox.value='';this.runSearch();}
+  });
   this.searchCase.addEventListener('change',()=>{syncCase();this.runSearch();});
   // F13 查找替换:普通文本,全文正文范围;命中预览后一次事务替换
   const replaceWrap=searchBlock.createDiv({cls:'html-atelier-searchwrap html-atelier-replacewrap'});
@@ -156,7 +162,7 @@ export class HtmlPanelView extends ItemView {
   const replaceAllBtn=replaceWrap.createEl('button',{cls:'html-atelier-btnrow',attr:{type:'button'},text:t('searchReplaceAll')});
   this.replaceAllBtn=replaceAllBtn;
   replaceAllBtn.addEventListener('click',()=>this.replaceAll());
-  this.replaceBox.addEventListener('keydown',e=>{if(e.key==='Enter')this.replaceAll();});
+  this.replaceBox.addEventListener('keydown',e=>{if(e.key==='Enter'&&!e.isComposing){e.preventDefault();this.replaceAll();}});
   this.searchResults=root.createDiv({cls:'html-atelier-searchresults'});
   this.tabsEl=root.createDiv({cls:'html-atelier-tabs'});
   this.content=root.createDiv({cls:'html-atelier-panelcontent'});
@@ -202,15 +208,21 @@ export class HtmlPanelView extends ItemView {
   this.toolbar?.refresh();
   if(!this.saveBtn)return;
   const s=active?.session,pending=active?.pendingSource;
-  this.undoBtn.disabled=!s||(!pending&&s.controller.undoDepth===0)||s.operation!=='idle';
-  this.redoBtn.disabled=!s||!!pending||s.controller.redoDepth===0||s.operation!=='idle';
-  this.saveBtn.disabled=!s||(!s.dirty&&!pending)||s.operation!=='idle'||s.contentState==='conflict';
+  const locked=!s||s.operation!=='idle'||s.contentState==='missing';
+  this.undoBtn.disabled=locked||(!pending&&s.controller.undoDepth===0);
+  this.redoBtn.disabled=locked||!!pending||s.controller.redoDepth===0;
+  this.saveBtn.disabled=locked||(!s.dirty&&!pending)||s.contentState==='conflict';
  }
 
  // 语言热切:面板静态文案此前只在 onOpen 求值一次,切换语言后标签页与占位符
  // 会留在旧语言(工具栏更明显——它是现在唯一的模式入口)。
+ private language(){
+  return resolveLocale(this.callbacks.settings().ui.language,(window as {moment?:{locale:()=>string}}).moment?.locale()??null);
+ }
+
  relabel(){
   if(!this.content)return;
+  this.contentEl.lang=this.language();
   const t=this.callbacks.t;
   for(const [button,key] of [[this.undoBtn,'panelUndo'],[this.redoBtn,'panelRedo']] as const){
    button.setAttribute('aria-label',t(key));
@@ -223,6 +235,7 @@ export class HtmlPanelView extends ItemView {
   this.replaceBox.placeholder=this.callbacks.t('searchReplace');
   this.replaceToggle.setAttribute('aria-label',this.callbacks.t('panelToggleReplace'));
   this.replaceAllBtn.setText(this.callbacks.t('searchReplaceAll'));
+  this.runSearch();
   this.toolbar?.relabel(this.callbacks.t);
   this.refresh(true);
  }
@@ -289,6 +302,7 @@ export class HtmlPanelView extends ItemView {
   this.fileLabel.toggleClass('html-atelier-fileempty',!file);
   this.fileLabel.title=file??t('panelNoActiveHtml');
   const s=active?.session??null;
+  if(s!==this.searchOwner||(s?.revision??-1)!==this.searchRevision||this.includeHidden!==this.callbacks.settings().search.includeHidden)this.runSearch();
   this.saveBtn.setText(t('tbSave'));
   // 状态栏:文件状态 + 草稿状态(§4.2)
   let fileStatus:string;
@@ -370,7 +384,7 @@ export class HtmlPanelView extends ItemView {
    // 冲突操作条在编辑标签常显,不受选中对象影响(报告 §11.1)
    const bar=this.content.createDiv({cls:'html-atelier-conflictbar'});
    bar.createDiv({text:t('conflictTitle')});
-   const b1=bar.createEl('button',{attr:{'type':'button'},text:t('conflictApply')});
+   const b1=bar.createEl('button',{attr:{'type':'button'},text:t('menuConflict')});
    b1.addEventListener('click',()=>this.callbacks.conflictOpen());
    const b2=bar.createEl('button',{attr:{'type':'button'},text:t('conflictUseDiskVersion')});
    b2.addEventListener('click',()=>this.callbacks.adoptRemote());
@@ -411,7 +425,7 @@ export class HtmlPanelView extends ItemView {
   const wrap=this.content.createDiv({cls:'html-atelier-form'});
   const head=wrap.createDiv({cls:'html-atelier-formhead'});
   head.createSpan({text:t('formTextLabel')});
-  head.createSpan({cls:'html-atelier-muted',text:seg.kind});
+  head.createSpan({cls:'html-atelier-muted',text:t(seg.kind==='标题'?'kindHeading':seg.kind==='段落'?'kindParagraph':seg.kind==='按钮'?'kindButton':seg.kind==='链接'?'changesKindLink':'changesKindText')});
   const ta=wrap.createEl('textarea',{cls:'html-atelier-textarea',attr:{rows:'5','aria-label':t('formTextLabel'),spellcheck:'false'}});
   ta.value=seg.text;
   const hint=wrap.createDiv({cls:'html-atelier-hint',text:t('formHintSegment')});
@@ -425,7 +439,7 @@ export class HtmlPanelView extends ItemView {
    let ci=node?containerIndexForOffset(map,node.start,index):-1;
    if(ci<0)ci=map.findIndex(c=>c.logical.includes(seg.text));
    if(ci>=0){(window as unknown as {htmlAtelierSelection?:SelectionInfo|null}).htmlAtelierSelection={kind:'paragraph',containerIndex:ci};this.refresh(true);}
-   else new Notice(t0(this.callbacks,'noticeParagraphUnavailable'));
+   else new Notice(this.callbacks.t('noticeParagraphUnavailable'));
   });
   const restore=btnRow.createEl('button',{attr:{'type':'button'},text:t('formRestore')});
   // 快照会过期:输入期间面板不再逐键重建表单,所以"基准段/当前段"都必须按 id
@@ -578,27 +592,21 @@ export class HtmlPanelView extends ItemView {
   updateResolved();
   hrefInput.addEventListener('input',updateResolved);
   const commitHref=()=>{
-   if(this.callbacks.getActiveSession()?.session!==s)return;
-   if(!href){ // 无 href 属性:在标签名后插入
-    const insert=el.startTagStart+2;
-    this.callbacks.applyTextPatch({start:insert,end:insert,expected:'',replacement:` href="${escapeAttrValue(hrefInput.value,'"')}"`});
-    return;
-   }
-   if(href.value===hrefInput.value)return;
-   const q=href.quote===''?'':href.quote;
-   this.callbacks.applyTextPatch({start:href.valueStart,end:href.valueEnd,expected:href.value,
-    replacement:escapeAttrValue(hrefInput.value,q===''?'':q)});
+   this.commitAttr(s,el.id,'href',hrefInput.value);
+   updateResolved();
   };
   hrefInput.addEventListener('change',commitHref);
-  hrefInput.addEventListener('blur',commitHref);
   const btnRow=wrap.createDiv({cls:'html-atelier-btnrow'});
   const pick=btnRow.createEl('button',{attr:{'type':'button'},text:t('formLinkBrowse')});
   pick.addEventListener('click',()=>{void (async()=>{
    const path=await this.callbacks.pickLibraryFile(f=>['html','htm'].includes(f.extension.toLowerCase()));
-   if(path){hrefInput.value=path;commitHref();}
+   if(path){hrefInput.value=pickedFileRef(s.filePath,path);commitHref();}
   })();});
   const test=btnRow.createEl('button',{attr:{'type':'button'},text:t('formLinkOpenTest')});
-  test.addEventListener('click',()=>{window.open(hrefInput.value,'_blank','noopener');});
+  test.addEventListener('click',()=>{
+   if(this.callbacks.getActiveSession()?.session!==s)return;
+   this.callbacks.openResolvedLink(this.callbacks.resolvePageLink(hrefInput.value,s.filePath));
+  });
   // 链接文字(单节点内)
   const textSeg=this.linkTextSegment(s,el.start,el.end);
   if(textSeg){
@@ -608,7 +616,10 @@ export class HtmlPanelView extends ItemView {
    ta.addEventListener('change',()=>{
     if(this.callbacks.getActiveSession()?.session!==s)return;
     const idx2=new SourceIndex(s.workingSource);
-    const cur=idx2.nodes.find((n):n is TextNodeInfo=>n.kind==='text'&&n.start===textSeg.start);
+    const link=idx2.nodes[el.id];
+    if(link?.kind!=='element'||link.tag!=='a')return;
+    const current=this.linkTextSegment(s,link.start,link.end);
+    const cur=idx2.nodes.find((n):n is TextNodeInfo=>n.kind==='text'&&n.start===current?.start);
     if(cur&&cur.raw!==ta.value)this.callbacks.applyTextPatch({start:cur.start,end:cur.end,expected:cur.raw,replacement:escapeText(ta.value)});
    });
   }
@@ -649,22 +660,22 @@ export class HtmlPanelView extends ItemView {
   wrap.createDiv({cls:'html-atelier-formhead'}).createSpan({text:t('formImageSrc')});
   const srcInput=wrap.createEl('input',{cls:'html-atelier-input',attr:{type:'text','aria-label':t('formImageSrc'),spellcheck:'false'}});
   srcInput.value=src?.value??'';
-  srcInput.addEventListener('change',()=>this.commitAttr(s,index,el.id,'src',src,srcInput.value));
+  srcInput.addEventListener('change',()=>this.commitAttr(s,el.id,'src',srcInput.value));
   const altWrap=wrap.createDiv({cls:'html-atelier-formhead'});
   altWrap.createSpan({text:t('formImageAlt')});
   const altInput=wrap.createEl('input',{cls:'html-atelier-input',attr:{type:'text','aria-label':t('formImageAlt')}});
   altInput.value=alt?.value??'';
-  altInput.addEventListener('change',()=>this.commitAttr(s,index,el.id,'alt',alt,altInput.value));
+  altInput.addEventListener('change',()=>this.commitAttr(s,el.id,'alt',altInput.value));
   const btnRow=wrap.createDiv({cls:'html-atelier-btnrow'});
   const pick=btnRow.createEl('button',{attr:{'type':'button'},text:t('formImagePick')});
   pick.addEventListener('click',()=>{void (async()=>{
    const path=await this.callbacks.pickLibraryFile(f=>['png','jpg','jpeg','webp','gif','svg','bmp','avif'].includes(f.extension.toLowerCase()));
-   if(path){srcInput.value=path;this.commitAttr(s,index,el.id,'src',src,path);}
+   if(path){srcInput.value=pickedFileRef(s.filePath,path);this.commitAttr(s,el.id,'src',srcInput.value);}
   })();});
   const imp=btnRow.createEl('button',{attr:{'type':'button'},text:t('formImageImport')});
   imp.addEventListener('click',()=>{void (async()=>{
    const path=await this.callbacks.importImage();
-   if(path){srcInput.value=path;this.commitAttr(s,index,el.id,'src',src,path);}
+   if(path){srcInput.value=pickedFileRef(s.filePath,path);this.commitAttr(s,el.id,'src',srcInput.value);}
   })();});
   // picture/srcset 提示(F15)
   const inPicture=index.nodes.some(n=>n.kind==='element'&&n.tag==='picture'&&n.childIds.includes(el.id));
@@ -675,7 +686,8 @@ export class HtmlPanelView extends ItemView {
    const single=wrap.createEl('button',{attr:{'type':'button'},text:t('formImageReplaceSingle')});
    single.addEventListener('click',()=>{
     if(this.callbacks.getActiveSession()?.session!==s)return;
-    const src2=this.callbacks.getActiveSession()?.session.workingSource??'';
+    const src2=s.workingSource;
+    if(index.source!==src2){this.refresh(true);new Notice(t('noticePatchRejected'));return;}
     const patches:import('../core/patch').TextPatch[]=[];
     // 删除整个属性的区间计算在 panelHelpers.planSrcsetRemoval(纯函数):
     // 探针与单测直接调用同一实现,否则"忠实转写"只会复刻旧算法(round4 BUG 12)
@@ -690,25 +702,27 @@ export class HtmlPanelView extends ItemView {
   this.content.append(wrap);
  }
 
- private commitAttr(s:DocumentSession,index:SourceIndex,elId:number,attrName:string,attr:AttrInfo|undefined,value:string){
-  if(this.callbacks.getActiveSession()?.session!==s)return;
-  const el=index.nodes.find(n=>n.kind==='element'&&n.id===elId);
-  if(!el||el.kind!=='element')return;
+ private commitAttr(s:DocumentSession,elId:number,attrName:'src'|'alt'|'href',value:string){
+  if(this.callbacks.getActiveSession()?.session!==s||!this.callbacks.flushSource())return;
+  // 上一次更改可能已经移动了其他属性的偏移。按元素重新定位,按源切片校验实体。
+  const el=new SourceIndex(s.source).nodes[elId];
+  if(el?.kind!=='element'||el.tag!==(attrName==='href'?'a':'img'))return;
+  const attr=el.attrs.find(a=>a.name===attrName);
+  const apply=(patch:import('../core/patch').TextPatch)=>this.callbacks.applyPatches([patch],attrName==='href'?'attribute':'image',null);
   if(attr&&attr.hasEqual){
    if(attr.value===value)return;
-   this.callbacks.applyTextPatch({start:attr.valueStart,end:attr.valueEnd,expected:attr.value,
+   apply({start:attr.valueStart,end:attr.valueEnd,expected:s.source.slice(attr.valueStart,attr.valueEnd),
     replacement:escapeAttrValue(value,attr.quote===''?'':attr.quote)});
   }else if(attr){
    // 无值属性(<img alt>):在属性名之后补值。此前这一支什么都不做,输入被静默丢弃
-   this.callbacks.applyTextPatch({start:attr.end,end:attr.end,expected:'',
+   apply({start:attr.end,end:attr.end,expected:'',
     replacement:`="${escapeAttrValue(value,'"')}"`});
   }else{
    // 属性名必须来自调用方:此前恒用 attrNameOf(tag)(img 恒为 "src"),
    // 于是在 alt 字段输入会写出第二个 src,图片被写坏且 alt 依然缺失(审计 round4 BUG 18)
    const insert=el.startTagStart+1+el.tag.length;
-   this.callbacks.applyTextPatch({start:insert,end:insert,expected:'',replacement:` ${attrName}="${escapeAttrValue(value,'"')}"`});
+   apply({start:insert,end:insert,expected:'',replacement:` ${attrName}="${escapeAttrValue(value,'"')}"`});
   }
-  void s;
  }
 
  // ---- 大纲/文案列表(F10) ----
@@ -778,7 +792,7 @@ export class HtmlPanelView extends ItemView {
    const row=textList.createEl('button',{cls:`html-atelier-row html-atelier-textrow${blank?' html-atelier-muted':''}`,attr:{type:'button'}});
    // 空段落也要列出来:此前直接 continue,段落被清空后就从列表里彻底消失,
    // 用户再也找不回它(审计复检 §3.23 M8)。
-   row.setText(blank?t('outlineBlankRow'):c.logical.slice(0,80));
+   row.setText(blank?t('outlineBlankRow'):excerpt(c.logical,0,80));
    row.addEventListener('click',()=>{
     if(blank){
      // 空容器没有文字节点可定位:直接打开整段表单,让用户把内容写回去
@@ -808,21 +822,23 @@ export class HtmlPanelView extends ItemView {
   for(const {base:b,work:w} of alignSegments(base,work)){
    if(b&&w){
     if(b.text!==w.text)items.push({kind:'text',id:w.id,before:b.text,after:w.text,start:w.start,end:w.end,raw:w.text,locateId:w.id});
-   }else if(w)items.push({kind:'text',id:w.id,before:'(新增)',after:w.text,start:w.start,end:w.end,raw:w.text,locateId:w.id});
-   else if(b)items.push({kind:'text',id:b.id,before:b.text,after:'(删除)',start:b.start,end:b.end,raw:b.text,locateId:null});
+   }else if(w)items.push({kind:'text',id:w.id,before:t('changesAdded'),after:w.text,start:w.start,end:w.end,raw:w.text,locateId:w.id});
+   else if(b)items.push({kind:'text',id:b.id,before:b.text,after:t('changesRemoved'),start:b.start,end:b.end,raw:b.text,locateId:null});
   }
-  if(s.workingSource!==s.baseSource&&!items.length)items.push({kind:'source',id:'src',before:s.baseSource.slice(0,200),after:s.workingSource.slice(0,200),start:0,end:s.workingSource.length,raw:s.workingSource,locateId:null});
+  if(s.workingSource!==s.baseSource&&!items.length)items.push({kind:'source',id:'src',before:excerpt(s.baseSource,0,200),after:excerpt(s.workingSource,0,200),start:0,end:s.workingSource.length,raw:s.workingSource,locateId:null});
   if(!items.length){wrap.createDiv({cls:'html-atelier-panelnote',text:t('changesEmpty')});return;}
   const head=wrap.createDiv({cls:'html-atelier-btnrow'});
+  const revision=s.revision;
   const restoreAll=head.createEl('button',{attr:{'type':'button'},text:t('changesRestoreAll')});
   restoreAll.addEventListener('click',()=>{
+   if(this.callbacks.getActiveSession()?.session!==s||!this.callbacks.flushSource()||s.revision!==revision)return;
    if(!window.confirm(t('changesConfirmAll',{n:String(items.length)})))return;
-   for(const item of [...items].reverse())this.restoreItem(s,item);
+   this.callbacks.applyPatches([{start:0,end:s.source.length,expected:s.source,replacement:s.baseSource}],'source',null,'restore');
   });
   for(const item of items){
    const row=wrap.createDiv({cls:'html-atelier-change'});
    const rowHead=row.createDiv({cls:'html-atelier-changehead'});
-   rowHead.createSpan({cls:'html-atelier-muted',text:t('changesKindText')});
+   rowHead.createSpan({cls:'html-atelier-muted',text:t(item.kind==='source'?'changesKindSource':'changesKindText')});
    const btns=rowHead.createDiv({cls:'html-atelier-btnrow'});
    const loc=btns.createEl('button',{attr:{'type':'button'},text:t('changesLocation')});
    loc.addEventListener('click',()=>this.callbacks.locateChange(item.start,item.locateId));
@@ -929,7 +945,7 @@ export class HtmlPanelView extends ItemView {
    r.createSpan({text:opts.text,attr:opts.title?{title:opts.title}:undefined});
    if(opts.count&&opts.count>1)r.createSpan({cls:'html-atelier-count',text:`×${opts.count}`});
    r.addEventListener('keydown',ev=>{
-    if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();r.click();}
+    if(ev.target===r&&(ev.key==='Enter'||ev.key===' ')){ev.preventDefault();r.click();}
    });
    return r;
   };
@@ -952,7 +968,7 @@ export class HtmlPanelView extends ItemView {
    // 后缀拼在截断之后才不会被切掉,且显示了后缀就不再画 ×N 徽标(双计数)。
    // 首次现无文字(图片链接)时用后面出现收到的文字,而不是直接退到路径。
    const distinct=e.texts.length>1;
-   const base=(e.text||e.texts[0]||e.resolved.file?.path||e.resolved.target).slice(0,60);
+   const base=excerpt(e.text||e.texts[0]||e.resolved.file?.path||e.resolved.target,0,60);
    const mainText=distinct?`${base}${t('linksMore',{n:String(e.count)})}`:base;
    const r=card(ol.body,{label:linkKindLabel(e.resolved,t),
     text:mainText,title:e.raw,count:distinct?undefined:e.count});
@@ -1003,7 +1019,7 @@ export class HtmlPanelView extends ItemView {
   const res=section('resources',t('linksAssets'),list.length);
   if(!list.length)res.body.createDiv({cls:'html-atelier-panelnote',text:t('resourcesEmpty')});
   for(const r0 of list){
-   const r=card(res.body,{label:r0.tag,text:r0.raw.slice(0,60),title:r0.raw});
+   const r=card(res.body,{label:r0.tag,text:excerpt(r0.raw,0,60),title:r0.raw});
    // 文案按 status 取,不要按 local/remote 二选一:那样 'blocked'(按设置拦截的网络资源)
    // 会显示成"远程",用户看不出资源为什么加载不了(审计 round4 缺陷 36)。
    r.createSpan({cls:`html-atelier-badge html-atelier-badge-${r0.status}`,
@@ -1021,108 +1037,118 @@ export class HtmlPanelView extends ItemView {
 
  // ---- 搜索(F09) ----
  private searchDebounceTimer:number|null=null;
- private runSearchDebounced(){
-  if(this.searchDebounceTimer)window.clearTimeout(this.searchDebounceTimer);
-  this.searchDebounceTimer=window.setTimeout(()=>this.runSearch(),150);
+ private searchOwner:DocumentSession|null=null;
+ private searchRevision=-1;
+ private includeHidden=false;
+
+ private cancelSearchTimer(){
+  if(this.searchDebounceTimer!==null)window.clearTimeout(this.searchDebounceTimer);
+  this.searchDebounceTimer=null;
  }
 
- private runSearch(){
-  const q=this.searchBox.value;
+ async onClose(){this.cancelSearchTimer();}
+
+ private runSearchDebounced(){
+  this.cancelSearchTimer();
   this.searchResults.empty();
   this.searchHits=[];
   this.searchAt=-1;
-  if(!q)return;
-  const s=this.callbacks.getActiveSession()?.session;
-  if(!s)return;
-  const {index,map}=this.rebuild();
-  void index;
-  const containers=map;
-  const caseSensitive=this.searchCase.checked;
-  const needle=caseSensitive?q:q.toLowerCase();
-  for(const [ci,c] of containers.entries()){
-   if(c.hidden&&!this.callbacks.settings().search.includeHidden)continue;
-   const hay=caseSensitive?c.logical:c.logical.toLowerCase();
-   let at=hay.indexOf(needle);
-   while(at>=0){
-    this.searchHits.push({containerIndex:ci,start:at,end:at+q.length,
-     preview:c.logical.slice(Math.max(0,at-20),at+q.length+20),path:c.tag,hidden:c.hidden});
-    at=hay.indexOf(needle,at+Math.max(1,q.length));
-   }
-  }
-  const t=this.callbacks.t;
-  if(!this.searchHits.length){this.searchResults.createDiv({cls:'html-atelier-hint',text:t('searchNoResults')});return;}
-  for(const [i,hit] of this.searchHits.entries()){
-   const row=this.searchResults.createDiv({cls:'html-atelier-row html-atelier-searchhit'});
-   row.setText(`${hit.path}: …${hit.preview}…${hit.hidden?t('outlineHiddenMark'):''}`);
-   row.addEventListener('click',()=>{
-    const s2=this.callbacks.getActiveSession()?.session;
-    if(!s2)return;
-    const {index:idx,map}=this.rebuild();
-    const c=map[hit.containerIndex];
-    const r=rangesForLogical(c,hit.start,hit.end);
-    if(r.length===1){
-     const seg=this.segmentAt(idx,r[0].srcStart);
-     // 走视图自己的选择路径(同点击预览文字):此前只改全局选择,视图的 selected 还是
-     // 旧段落,切到编辑后实线框画在旧选择上、命中处什么都不显示(宣传片 08 镜头实测)
-     if(seg)this.callbacks.selectInPreview(seg.id);
-    }else this.callbacks.revealInPreview(hit.containerIndex,hit.start,hit.end);
-   });
-   void i;
-  }
+  this.callbacks.clearMatch();
+  if(this.searchBox.value)this.searchDebounceTimer=window.setTimeout(()=>this.runSearch(),150);
  }
 
- // F13:全部替换(普通文本,单节点命中;跨节点命中计数跳过;一次事务,可整体撤销)
- private replaceAll(){
+ private runSearch(){
+  this.cancelSearchTimer();
   const q=this.searchBox.value;
-  const replacement=this.replaceBox.value;
-  if(!q||!this.searchHits.length)return;
-  const s=this.callbacks.getActiveSession()?.session;
-  if(!s)return;
-  const {index,map}=this.rebuild();
-  const patches:import('../core/patch').TextPatch[]=[];
-  let skipped=0;
-  for(const hit of this.searchHits){
-   const c=map[hit.containerIndex];
-   const ranges=rangesForLogical(c,hit.start,hit.end);
-   if(ranges.length!==1){skipped++;continue;}
-   const r=ranges[0];
-   patches.push({start:r.srcStart,end:r.srcEnd,expected:index.source.slice(r.srcStart,r.srcEnd),replacement:escapeText(replacement)});
-  }
-  if(!patches.length){new Notice(t0(this.callbacks,'searchNoResults'));return;}
-  try{
-   // applyPatches 内部已捕获 PatchError 并提示,不会抛出;必须看返回值
-   const applied=this.callbacks.applyPatches(patches,'text','replace-all',undefined,true);
-   if(applied){if(skipped)new Notice(t0(this.callbacks,'searchSkipped',{n:String(skipped)}));return;}
-  }catch{
-   // 相邻命中且替换长度变化时,单事务会被相邻边界防护拒绝(patch.ts)。
-   // 真降级:一次一处、各自独立事务(一次撤销一步),好过整批不动
-   // (审计复检 §3.3:原注释承诺了降级,代码里并没有)。
-  }
-  let done=0;
-  // 按原命中逐个应用,并用累计位移重定位后续命中。
-  // 不能"每步重新搜索第一个匹配":替换文本会与其后的原文拼出新的匹配,同一处被反复
-  // 改写(实测 '谢谢谢谢' + '非常感谢' 得到 '非常感非常感非常感谢')。
-  const ordered=[...patches].sort((a,b)=>a.start-b.start);
-  let delta=0;
-  for(const p of ordered){
-   const session=this.callbacks.getActiveSession()?.session;
-   if(!session)break;
-   const src=session.workingSource;
-   const start=p.start+delta,end=p.end+delta;
-   if(start<0||end>src.length||start>end)break;
-   const one=this.callbacks.applyPatches([{start,end,expected:src.slice(start,end),replacement:p.replacement}],'text','replace-all',undefined,true);
-   if(!one)break; // 单点都无法应用:停止,避免死循环
-   delta+=p.replacement.length-(p.end-p.start);
-   done++;
-  }
-  if(!done)new Notice(t0(this.callbacks,'searchNoResults'));
-  else if(done<patches.length)new Notice(t0(this.callbacks,'searchSkipped',{n:String(patches.length-done)}));
+  const s=this.callbacks.getActiveSession()?.session??null;
+  this.searchOwner=s;
+  this.searchRevision=s?.revision??-1;
+  this.includeHidden=this.callbacks.settings().search.includeHidden;
+  this.searchResults.empty();
+  this.searchResults.scrollTop=0;
+  this.searchHits=[];
+  this.searchAt=-1;
+  this.callbacks.clearMatch();
+  if(!q||!s)return;
+  this.searchHits=findText(s.source,q,this.searchCase.checked,this.includeHidden);
+  this.renderHits();
  }
 
- private segmentAt(index:SourceIndex,offset:number){
-  const model=parseDocument(this.callbacks.getActiveSession()?.session.workingSource??'');
-  void index;
-  return model.segments.find(seg=>offset>=seg.start&&offset<=seg.end)??null;
+ private renderHits(first=0){
+  const t=this.callbacks.t;
+  const hits=this.searchHits;
+  this.searchResults.empty();
+  if(!hits.length){this.searchResults.createDiv({cls:'html-atelier-hint',text:t('searchNoResults')});return;}
+  const head=this.searchResults.createDiv({cls:'html-atelier-searchsummary'});
+  head.createSpan({attr:{role:'status'},text:t('searchTotal',{n:hits.length})});
+  for(const step of [-1,1]){
+   const b=head.createEl('button',{attr:{type:'button','aria-label':t(step<0?'searchPrev':'searchNext')}});
+   setIcon(b,step<0?'chevron-up':'chevron-down');
+   b.addEventListener('click',()=>this.moveMatch(step));
+  }
+  const append=(from:number)=>{
+   const end=Math.min(from+50,hits.length);
+   for(let i=from;i<end;i++){
+    const hit=hits[i];
+    const row=this.searchResults.createEl('button',{cls:'html-atelier-row html-atelier-searchhit',attr:{type:'button'}});
+    row.dataset.hitIndex=String(i);
+    row.append(hit.before);
+    row.createEl('mark',{text:hit.match});
+    row.append(hit.after);
+    if(hit.hidden)row.createSpan({cls:'html-atelier-muted',text:t('outlineHiddenMark')});
+    row.addEventListener('click',()=>{if(hits===this.searchHits)this.showMatch(i);});
+   }
+   if(end<hits.length){
+    const more=this.searchResults.createEl('button',{cls:'html-atelier-searchmore',attr:{type:'button'},text:t('searchMore')});
+    more.addEventListener('click',()=>{more.remove();append(end);});
+   }
+  };
+  append(first);
+ }
+
+ private moveMatch(step:number){
+  if(this.searchDebounceTimer!==null)this.runSearch();
+  const n=this.searchHits.length;
+  if(n)this.showMatch(this.searchAt<0?(step>0?0:n-1):(this.searchAt+step+n)%n);
+ }
+
+ private showMatch(i:number){
+  const owner=this.searchOwner,previousHits=this.searchHits;
+  if(!owner||!this.callbacks.flushSource()||previousHits!==this.searchHits)return;
+  if(owner!==this.callbacks.getActiveSession()?.session||owner.revision!==this.searchRevision){this.runSearch();return;}
+  const hit=this.searchHits[i];
+  if(!hit)return;
+  this.searchAt=i;
+  this.searchResults.querySelector('[aria-current]')?.removeAttribute('aria-current');
+  const selector='[data-hit-index="'+i+'"]';
+  let row=this.searchResults.querySelector<HTMLElement>(selector);
+  if(!row){
+   this.renderHits(Math.floor(i/50)*50);
+   row=this.searchResults.querySelector<HTMLElement>(selector);
+  }
+  if(row){
+   row.setAttribute('aria-current','true');
+   const list=this.searchResults,rect=row.getBoundingClientRect(),frame=list.getBoundingClientRect();
+   const top=frame.top+(list.firstElementChild?.clientHeight??0);
+   if(rect.top<top)list.scrollTop+=rect.top-top;
+   else if(rect.bottom>frame.bottom)list.scrollTop+=rect.bottom-frame.bottom;
+  }
+  this.searchResults.querySelector('[role=status]')?.setText(this.callbacks.t('searchCount',{i:i+1,n:this.searchHits.length}));
+  if(hit.hidden){this.callbacks.clearMatch();this.callbacks.locateInSource(hit.ranges[0].srcStart);}
+  else this.callbacks.revealMatch(hit.ranges);
+ }
+
+ private replaceAll(){
+  if(this.composing||!this.searchBox.value||!this.callbacks.flushSource())return;
+  // 绝不把上次输入或另一个标签的命中坐标用于当前文档。
+  this.runSearch();
+  const session=this.searchOwner;
+  if(!session||!this.searchHits.length)return;
+  const {patches,skipped}=planReplacements(session.source,this.searchHits,this.replaceBox.value);
+  if(skipped)new Notice(this.callbacks.t('searchSkipped',{n:skipped}));
+  if(!patches.length)return;
+  // 整段替空会改变预览标记编号。重建结构,避免后面的文本被填回前面的段落。
+  this.callbacks.applyPatches(patches,this.replaceBox.value.trim()?'text':'structure',null);
  }
 }
 
@@ -1130,11 +1156,6 @@ export class HtmlPanelView extends ItemView {
 // 便于单元测试与审计探针直接调用产品实现(而不是各自转写一份)。
 
 import {type SourceNode as SourceNode2,TextNodeInfo} from '../parsing/sourceIndex';
-
-function t0(cb:PanelCallbacks,key:'searchNoResults'|'searchSkipped'|'noticeParagraphUnavailable',params?:Record<string,string>):string{
- const tt=cb.t as unknown as (k:string,p?:Record<string,string>)=>string;
- return tt(key,params);
-}
 
 // 出链行的类别徽标:库内三类 + 未解析,其余(http/mailto/obsidian)归外部
 function linkKindLabel(resolved:ResolvedLink,t:Translator):string{

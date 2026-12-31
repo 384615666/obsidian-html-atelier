@@ -1,5 +1,5 @@
 import {App, Plugin, PluginSettingTab, Setting, setIcon} from 'obsidian';
-import {AtelierSettings,DEFAULT_SETTINGS} from './schema';
+import {AtelierSettings,DEFAULT_SETTINGS,normalizeSettings} from './schema';
 import {settingsText,settingsTextEn,settingsOptions,settingsOptionsEn,settingsPageText,settingsUnitText,RESTORE_GROUP_TEXT} from './settingsText';
 import {resolveLocale} from '../i18n';
 
@@ -85,7 +85,13 @@ export class AtelierSettingTab extends PluginSettingTab {
    ['source',['lineNumbers','lineWrapping','previewDelayMs']],
    ['ui',['language']],
   ];
-  const save=()=>this.set(current);
+  // 控件与落盘使用同一套边界,包括最大等待时间和关闭备份时的联动。
+  const syncControls:(()=>void)[]=[];
+  const save=()=>{
+   Object.assign(current,normalizeSettings(current).settings);
+   this.set(current);
+   for(const sync of syncControls)sync();
+  };
   for(const [group,keys] of groups){
    const section=containerEl.createDiv({cls:'html-atelier-settings-group'});
    const headRow=section.createDiv({cls:'html-atelier-settings-grouphead'});
@@ -116,16 +122,31 @@ export class AtelierSettingTab extends PluginSettingTab {
     if(typeof def==='boolean'){
      setting.setClass('html-atelier-setting').setClass('html-atelier-setting--toggle');
      setting.addToggle(t=>t.setValue(!!value()).onChange(v=>write(v)));
-    }else if(typeof def==='number'){
-     setting.setClass('html-atelier-setting').setClass('html-atelier-setting--number');
-     // 清空输入框时 Number('')===0 且 isFinite(0) 为真,会写进 0;空串必须忽略
-     // (审计复检 §3.23 M1)。
-     setting.addText(tx=>{tx.setValue(String(value())).onChange(v=>{const raw=v.trim();if(raw==='')return;const n=Number(raw);if(Number.isFinite(n))write(n);});});
+    }else if(typeof def==='number'||freeText){
+     setting.setClass('html-atelier-setting').setClass(freeText?'html-atelier-setting--text':'html-atelier-setting--number');
+     setting.addText(tx=>{
+      tx.setValue(String(value()));
+      const input=tx.inputEl;
+      const width=path==='preview.defaultWidth';
+      if(!freeText)input.inputMode='numeric';
+      const sync=()=>tx.setValue(String(value()));
+      syncControls.push(()=>{if(input!==input.ownerDocument.activeElement)sync();});
+      const commit=()=>{
+       const raw=input.value.trim();
+       if(path==='links.browserApplication')write(raw||'auto');
+       else if(width&&raw.toLowerCase()==='auto')write('auto');
+       else if(raw&&Number.isFinite(Number(raw)))write(Number(raw));
+       sync();
+      };
+      input.addEventListener('blur',commit);
+      input.addEventListener('keydown',e=>{
+       if(e.isComposing)return;
+       if(e.key==='Enter'){e.preventDefault();input.blur();}
+       if(e.key==='Escape'){e.stopPropagation();sync();input.blur();}
+      });
+     });
      const unit=UNIT_KEYS[path];
      if(unit)setting.controlEl.createSpan({cls:'html-atelier-setting-unit',text:settingsUnitText(unit,useEn)});
-    }else if(freeText){
-     setting.setClass('html-atelier-setting').setClass('html-atelier-setting--text');
-     setting.addText(tx=>{tx.setValue(String(value())).onChange(v=>write(v));});
     }else{
      // 枚举:选项与显示名都取自 settingsText 的同一张表 —— 存的是标识符,显示的是
      // 本地化文字。此前直接把标识符当标签,中文界面里看到的是 outline/previous/none
@@ -137,8 +158,20 @@ export class AtelierSettingTab extends PluginSettingTab {
      setting.addDropdown(d=>{
       for(const opt of options)d.addOption(opt,optionLabels[opt]);
       if(!options.length)d.addOption(String(def),String(def)); // 未登记标签的枚举:退化为标识符
-      d.setValue(String(value())).onChange(v=>write(v));
+      const sync=()=>{
+       d.setValue(String(value()));
+       if(path==='drafts.closeBehavior')d.selectEl.disabled=!current.drafts.enabled;
+      };
+      syncControls.push(sync);sync();
+      d.onChange(v=>write(v));
      });
+    }
+    // 自动关联行标题,不使用会在鼠标悬停时产生第二个气泡的 title。
+    const label=setting.settingEl.querySelector<HTMLElement>('.setting-item-name');
+    const control=setting.controlEl.querySelector<HTMLElement>('input,select,[role=switch],.checkbox-container');
+    if(label&&control){
+     label.id='ha-setting-'+group+'-'+key;
+     control.setAttribute('aria-labelledby',label.id);
     }
    }
   }

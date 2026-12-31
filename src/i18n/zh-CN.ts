@@ -76,6 +76,12 @@ export const zhCN2={
  statusHoverLocal:'本地:{target}',statusHoverRemote:'{host}',statusHoverMissing:'目标不存在:{target}',
  relinkTitle:'重新链接',relinkPick:'选择目标文件',relinkCopy:'复制地址',
  // 模式/宽度/缩放
+ cmdToggleSource:'切换源码模式',cmdToggleSplit:'切换分栏',embedUnknown:'未知参数：{keys}',embedNoPath:'缺少文件路径（path）。',
+ searchTotal:'找到 {n} 处',searchMore:'显示更多结果',kindHeading:'标题',kindParagraph:'段落',kindButton:'按钮',
+ changesAdded:'（新增）',changesRemoved:'（删除）',draftManagerNoMatch:'没有匹配的草稿。',
+ widthTitle:'自定义预览宽度',widthLabel:'宽度（240–3840 像素）',widthApply:'应用',widthError:'请输入 240 到 3840 之间的整数。',
+ saveAsSuffix:'副本',saveAsInvalid:'请输入有效的文件名和库内文件夹。',conflictResult:'合并结果',
+ embedOpen:'打开编辑',embedRefresh:'刷新',embedDraft:'草稿',embedFailed:'嵌入读取失败',embedMissing:'找不到文件：{path}',
  widthAuto:'自适应',widthDesktop:'桌面 1440',widthTablet:'平板 768',widthMobile:'手机 390',widthCustom:'自定义…',
  // 面板标签与状态
  tabEdit:'编辑',tabOutline:'大纲',tabChanges:'修改',tabResources:'链接',
@@ -115,7 +121,7 @@ export const zhCN2={
  conflictApply:'应用合并',conflictUseDiskVersion:'使用磁盘版本(放弃草稿)',conflictCancel:'取消',
  conflictExpired:'文件或草稿已变化,请重新比较。',conflictRecompare:'重新比较',
  conflictSummary:'无冲突 {n} 处将合并',conflictCount:'冲突 {n} 处',
- draftManagerTitle:'草稿管理',draftManagerEmpty:'当前没有草稿。',
+ draftManagerSelect:'请先勾选要丢弃的本机草稿。',draftManagerTitle:'草稿管理',draftManagerEmpty:'当前没有草稿。',
  draftManagerOpen:'打开原文件',draftManagerDiscard:'丢弃所选草稿',draftManagerSearch:'搜索草稿…',
  draftManagerStatusConflict:'冲突',draftManagerStatusMissing:'原文件缺失',draftManagerStatusNormal:'正常',
  draftManagerOtherDevice:'其他设备（只读）',draftManagerCopy:'备份副本（只读）',

@@ -1,4 +1,5 @@
 import {MarkdownRenderChild,Notice,TFile} from 'obsidian';
+import type {Translator} from '../i18n';
 import {makePreview,parseDocument} from '../model';
 import {inlineLocalStylesheets} from '../services/cssInline';
 import {createDataUrlFor,createInlineBudget,inlineLocalPreviewAssets,PreviewInlineIO} from '../services/previewAssets';
@@ -19,27 +20,27 @@ export class EmbedRenderChild extends MarkdownRenderChild {
  constructor(public app:{vault:{cachedRead(f:TFile):Promise<string>; readBinary(f:TFile):Promise<ArrayBuffer>}},containerEl:HTMLElement,private src:string,private sourcePath:string,
   private opts:{showDrafts:boolean; defaultHeight:number; autoHeightMax:number; showToolbar:boolean; nonce:string; allowNetwork:boolean; allowScripts:boolean},
   private hooks:{getFileByPath:(p:string)=>TFile|null; getResourcePath:(f:TFile)=>string;
-   openHtml:(path:string)=>void; isDirty:(path:string)=>boolean}){super(containerEl);}
+   openHtml:(path:string)=>void; isDirty:(path:string)=>boolean;t:Translator}){super(containerEl);}
 
  onload(){
-  const {params,error}=parseEmbedParams(this.src);
+  const {params,error}=parseEmbedParams(this.src,this.hooks.t);
   const container=this.containerEl.createDiv({cls:'html-atelier-embedbox'});
   if(error||!params||!params.path){
-   container.createDiv({cls:'html-atelier-embederror',text:error??'missing path'});
+   container.createDiv({cls:'html-atelier-embederror',text:error??this.hooks.t('embedNoPath')});
    return;
   }
   const file=this.hooks.getFileByPath(params.path);
   if(!file){
-   container.createDiv({cls:'html-atelier-embederror',text:`${params.path} (missing)`});
+   container.createDiv({cls:'html-atelier-embederror',text:this.hooks.t('embedMissing',{path:params.path})});
    return;
   }
   const head=container.createDiv({cls:'html-atelier-embedhead'});
   head.createSpan({cls:'html-atelier-muted',text:file.name});
-  if(this.hooks.isDirty(file.path)&&this.opts.showDrafts)head.createSpan({cls:'html-atelier-badge',text:'草稿'});
+  if(this.hooks.isDirty(file.path)&&this.opts.showDrafts)head.createSpan({cls:'html-atelier-badge',text:this.hooks.t('embedDraft')});
   if(this.opts.showToolbar&&params.toolbar){
-   const open=head.createEl('button',{attr:{type:'button'},text:'打开编辑'});
+   const open=head.createEl('button',{attr:{type:'button'},text:this.hooks.t('embedOpen')});
    open.addEventListener('click',()=>this.hooks.openHtml(file.path));
-   const reload=head.createEl('button',{attr:{type:'button'},text:'刷新'});
+   const reload=head.createEl('button',{attr:{type:'button'},text:this.hooks.t('embedRefresh')});
    reload.addEventListener('click',()=>{this.mounted=false;this.tryMount(true);});
   }
   const host=container.createDiv({cls:'html-atelier-embedhost'});
@@ -100,7 +101,7 @@ export class EmbedRenderChild extends MarkdownRenderChild {
    if(anchor)this.frame.addEventListener('load',()=>{
     try{this.frame?.contentDocument?.getElementById(anchor)?.scrollIntoView();}catch{/* ignore */}
    });
-  }).catch(()=>new Notice('嵌入读取失败'));
+  }).catch(()=>new Notice(this.hooks.t('embedFailed')));
  }
 
  private fileRef():TFile|null{

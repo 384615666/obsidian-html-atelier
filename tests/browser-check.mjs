@@ -1,4 +1,5 @@
 import {build} from 'esbuild';
+import {checkWorkbench} from './workbench-check.mjs';
 import {checkSourceEditor} from './source-editor-check.mjs';
 import {chromium} from 'playwright-core';
 import {writeFile,readFile,mkdir} from 'node:fs/promises';
@@ -647,6 +648,7 @@ try{
  assert.equal(deferredViews.activeIsRealView,true,'activeHtmlView 把延迟占位对象当成了活动视图: '+JSON.stringify(deferredViews));
  assert.equal(deferredViews.rendered,true,'后台延迟标签存在时当前文件显示为加载失败: '+JSON.stringify(deferredViews));
  await checkSourceEditor(page);
+ await checkWorkbench(page);
  assert.deepEqual(errors,[]);
  console.log('Browser checks passed: sidebar opening, isolated preview, modes UI, selection, live editing, restore, undo, save, external conflict, save-as draft, v2 draft recovery, adopt-remote, shared sessions, narrow sidebar, settings-actually-work (revision gate, change highlights, language hot-switch, dead key removed).');
 }finally{await browser.close();}

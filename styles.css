@@ -484,3 +484,65 @@
 @media (prefers-reduced-motion:reduce){
  .html-atelier-settings *,.html-atelier-settings *::before{transition:none!important;animation:none!important}
 }
+
+/* 英文标签较长,在小面板中优先放下文字。 */
+@container (max-width:355px){
+ .html-atelier-panel:lang(en) .html-atelier-tabs button>span:first-child,
+ .html-atelier-panel:lang(en) .html-atelier-modes button>span:first-child{display:none}
+}
+/* 搜索结果只标注实际命中的文本。整条结果是原生按钮,可折行和键盘定位。 */
+.html-atelier-panel .html-atelier-searchsummary{
+ position:sticky;top:0;z-index:1;background:var(--background-primary);
+ display:flex;align-items:center;gap:2px;padding:0 4px 4px;
+ font-size:var(--font-ui-smaller);color:var(--text-muted);
+}
+.html-atelier-searchsummary [role=status]{margin-inline-end:auto;font-variant-numeric:tabular-nums}
+.html-atelier-panel .html-atelier-searchsummary button{
+ display:flex;align-items:center;justify-content:center;border:0;background:transparent;box-shadow:none;
+ width:24px;height:24px;padding:4px;color:var(--text-muted);cursor:pointer;
+}
+.html-atelier-searchsummary svg{width:15px;height:15px}
+.html-atelier-panel .html-atelier-searchsummary button:hover{background:var(--background-modifier-hover)}
+.html-atelier-panel button.html-atelier-searchhit{
+ display:block;width:100%;line-height:1.6;white-space:normal;text-align:start;word-break:normal;
+ scroll-margin-block:4px;overflow-wrap:anywhere;
+}
+.html-atelier-searchhit mark{
+ background:var(--text-highlight-bg,rgba(255,191,0,.34));color:inherit;
+ font-weight:600;border-radius:2px;padding:0;
+}
+.html-atelier-panel .html-atelier-searchhit[aria-current=true]{background:var(--ha-tint);box-shadow:inset 2px 0 var(--ha-accent)}
+.html-atelier-searchmore{width:100%;margin-top:4px}
+.html-atelier-changehead,.html-atelier-formhead,.html-atelier-embedhead{flex-wrap:wrap}
+.html-atelier-embedhead span,.html-atelier-panel .html-atelier-resource span{overflow-wrap:anywhere;min-width:0}
+.html-atelier-view .html-atelier-modes{min-width:0;flex-wrap:wrap}
+.html-atelier-view .html-atelier-toolbarhost{max-height:45%;overflow:auto;flex:none}
+.html-atelier-view .html-atelier-filetitle{min-width:0}
+
+/* 原生模态,窄窗口内允许文字换行。 */
+.html-atelier-dialog h3{margin:0 0 12px}
+.html-atelier-dialog .html-atelier-form{gap:5px;margin-block:12px}
+.html-atelier-dialog .html-atelier-input,.html-atelier-dialog .html-atelier-textarea{box-sizing:border-box;width:100%}
+.html-atelier-dialog .html-atelier-checkrow{display:flex;align-items:center;gap:9px;margin-block:10px;cursor:pointer}
+.html-atelier-dialog .html-atelier-checkrow input{flex-shrink:0;margin:0}
+.html-atelier-dialog .html-atelier-btnrow{justify-content:flex-end;margin-top:16px;gap:8px}
+.html-atelier-dialog .html-atelier-btnrow button,.html-atelier-panel .html-atelier-conflictbar button{
+ max-width:100%;white-space:normal;height:auto;min-height:var(--input-height,30px);padding:5px 10px;line-height:1.4;
+}
+.html-atelier-dialog .html-atelier-btnrow button.html-atelier-savebtn,.html-atelier-dialog .html-atelier-btnrow button.mod-cta{
+ color:var(--text-on-accent);background:var(--interactive-accent);border-color:transparent;
+}
+.html-atelier-dialog .html-atelier-btnrow button.html-atelier-savebtn:hover:not(:disabled),
+.html-atelier-dialog .html-atelier-btnrow button.mod-cta:hover:not(:disabled){background:var(--interactive-accent-hover)}
+.html-atelier-dialog .html-atelier-drafts{margin-top:10px;max-height:52vh;overflow:auto}
+.html-atelier-dialog .html-atelier-draftrow{padding:8px 4px;cursor:default;border-bottom:1px solid var(--background-modifier-border)}
+.html-atelier-dialog .html-atelier-draftrow .html-atelier-checkrow{flex:1 1 180px;min-width:0;overflow-wrap:anywhere;margin:0}
+.html-atelier-dialog .html-atelier-draftrow .html-atelier-checkrow:has(:disabled){cursor:default;color:var(--text-muted)}
+.html-atelier-dialog .html-atelier-draftrow .html-atelier-badge{overflow-wrap:anywhere}
+.html-atelier-dialog .html-atelier-mergechunk{padding:12px;white-space:normal;word-break:normal;overflow-wrap:anywhere}
+.html-atelier-dialog .html-atelier-mergechunk .html-atelier-btnrow{justify-content:flex-start;margin-top:10px}
+.html-atelier-dialog .html-atelier-mergechunk button[aria-pressed=true]{background:var(--background-modifier-hover);color:var(--text-accent);border-color:var(--interactive-accent)}
+.html-atelier-dialog .html-atelier-diffline{white-space:pre-wrap;overflow-wrap:anywhere;margin-bottom:8px;user-select:text}
+.html-atelier-dialog .html-atelier-warn:not(:empty){margin-top:12px}
+.html-atelier-dialog .html-atelier-warn button{margin-inline-start:8px}
+.html-atelier-dialog .html-atelier-form textarea{font-family:var(--font-monospace);resize:vertical;min-height:5em}

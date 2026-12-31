@@ -1,9 +1,9 @@
-import {MarkdownView, Notice, Plugin, TFile, WorkspaceLeaf} from 'obsidian';
+import {type Command,MarkdownView, Notice, Plugin, TFile, WorkspaceLeaf} from 'obsidian';
 import {CONFLICT_SENTINEL,DocumentSession,type SessionIO} from './core/session';
 import {TextPatch} from './core/patch';
 import {AtelierSettings,normalizeSettings} from './settings/schema';
 import {AtelierSettingTab} from './settings/tab';
-import {createTranslator,resolveLocale,Translator} from './i18n';
+import {createTranslator,resolveLocale,Translator,type TranslationKey} from './i18n';
 import {LinkRouter,electronBrowserLauncher,resolveLink,type ResolvedLink} from './services/links';
 import {backlinksFor} from './services/linkIndex';
 import {NavigationService} from './services/nav';
@@ -184,16 +184,17 @@ export default class HtmlAtelier extends Plugin {
    openFileByPath:(path:string)=>{void this.app.workspace.openLinkText(path,'',false);},
    pickLibraryFile:async(filter:(f:{path:string; extension:string})=>boolean)=>{
     return new Promise<string|null>(resolve=>{
-     filePickerModal(this.app,f=>filter({path:f.path,extension:f.extension}),path=>resolve(path));
+     filePickerModal(this.app,f=>filter({path:f.path,extension:f.extension}),path=>resolve(path),()=>resolve(null));
     });
    },
    importImage:async()=>{
+    const view=this.activeHtmlView(),session=view?.session;
+    if(!view||!session)return null;
     const input=createEl('input');
     input.type='file';
     input.accept='image/*';
-    const picked=await new Promise<File|null>(r=>{input.addEventListener('change',()=>r(input.files?.[0]??null));input.click();});
-    if(!picked)return null;
-    const view=this.activeHtmlView();
+    const picked=await new Promise<File|null>(r=>{input.addEventListener('change',()=>r(input.files?.[0]??null));input.addEventListener('cancel',()=>r(null));input.click();});
+    if(!picked||this.activeHtmlView()?.session!==session)return null;
     const dir=view?.file?.parent?.path&&view.file.parent.path!=='/'?view.file.parent.path:'';
     const ext=picked.name.match(/(\.[^.]+)$/)?.[1]??'';
     const stem=picked.name.replace(/(\.[^.]+)$/,'');
@@ -210,9 +211,9 @@ export default class HtmlAtelier extends Plugin {
    conflictOpen:()=>this.openConflict(),
    adoptRemote:()=>void this.adoptRemote(),
    exportDraftAsCopy:()=>this.openSaveAs(),
-   searchAll:(q:string,caseSensitive:boolean,includeHidden:boolean)=>{
-    void q;void caseSensitive;void includeHidden;return [];
-   },
+   flushSource:()=>this.activeHtmlView()?.flushSourceSync()??false,
+   revealMatch:(ranges:import('./parsing/textMap').SourceRange[])=>this.activeHtmlView()?.revealMatch(ranges),
+   clearMatch:()=>this.activeHtmlView()?.clearMatch(),
    // 链接区(资源标签):反链反演自公开的 resolvedLinks;出链用与 LinkRouter 同一解析器。
    // 基路径由面板传本会话文件路径 —— 活动视图在多 HTML 视图时可能是另一个文件
    listBacklinks:(path:string)=>backlinksFor(this.app.metadataCache.resolvedLinks,path),
@@ -378,7 +379,7 @@ export default class HtmlAtelier extends Plugin {
   if(!view.flushSourceSync())return false;
   try{
    const {event}=session[direction]();
-   this.afterHistoryMove(session,event.steps.some(step=>step.kind==='source'));
+   this.afterHistoryMove(session,event.steps.some(step=>step.kind!=='text'));
   }catch(e){new Notice(e instanceof Error?e.message:String(e));}
   return true;
  }
@@ -428,6 +429,7 @@ export default class HtmlAtelier extends Plugin {
   void this.saveData(this.buildPluginData());
   if(langChanged){
    this.translator=createTranslator(resolveLocale(next.ui.language,this.hostLang));
+   for(const {command,prefix,key} of this.commandLabels)command.name=prefix+this.t(key);
    this.settingTab.display();
    this.refreshPanels(true);
    for(const v of this.htmlViews())v.relabelToolbar();
@@ -443,9 +445,10 @@ export default class HtmlAtelier extends Plugin {
   // 网络开关也写进嵌入的 CSP(此前嵌入写死放行,不受开关控制——README 曾以注记兜底,
   // 现已改为遵循设置);已渲染的嵌入随开关重绘
   if(networkChanged){this.rerenderFrames();this.refreshEmbedHosts();}
+  if(next.search.includeHidden!==prev.search.includeHidden)this.refreshPanels();
   if(highlightChanged)for(const v of this.htmlViews())v.applyChangeHighlights();
   if(sourceChanged)for(const v of this.htmlViews())v.reconfigureSourceEditor();
-  if(embeddingsChanged)this.refreshEmbedHosts();
+  if(embeddingsChanged||langChanged)this.refreshEmbedHosts();
   // 开关拨动后存量会话的 draftStatus 不会自愈:关闭期间编辑过的会话停在 disabled,
   // 重新开启后面板继续谎报"备份已关闭",直到下一次编辑(审计 m4)。按新设置重算:
   // 开启时脏会话立即重排备份、干净会话清掉残留草稿回 idle;关闭时统一标 disabled。
@@ -696,12 +699,13 @@ export default class HtmlAtelier extends Plugin {
     {getFileByPath:(p)=>{const f=this.app.vault.getAbstractFileByPath(p);return f instanceof TFile?f:null;},
      getResourcePath:(f)=>this.app.vault.getResourcePath(f),
      openHtml:(p)=>{void this.app.workspace.openLinkText(p,'',false);},
-     isDirty:(p)=>this.sessions.get(p)?.dirty===true});
+     t:this.t,isDirty:(p)=>this.sessions.get(p)?.dirty===true});
    ctx.addChild(child);
   });
  }
 
  // ---- 命令(F18 §8.2) ----
+ private commandLabels:{command:Command;prefix:string;key:TranslationKey}[]=[];
  private registerCommands(){
   const needView=()=>this.activeHtmlView();
   const needSession=()=>{const v=needView();return v?.session&&v.file?{v,s:v.session,f:v.file}:null;};
@@ -709,29 +713,37 @@ export default class HtmlAtelier extends Plugin {
   // 认为命令永远可用 —— 20 个命令里 0 个真正受限(审计 round4 缺陷 41)。
   // 约定:run(checking) 返回该命令当前是否可用;checking=true 时只判定不执行。
   // 守卫包装在 src/services/commands.ts(抽出以便测试/探针调用同一实现)
-  const cmd=(id:string,name:string,run:(checking:boolean)=>boolean)=>{
-   this.addCommand({id,name,checkCallback:guardCommand(run)});
+  const register=(key:TranslationKey,options:Omit<Command,'name'>)=>{
+   const name=this.t(key);
+   const command=this.addCommand({...options,name});
+   // 保留宿主给命令加的插件名前缀和原 ID,切换语言不重新注册快捷键。
+   if(command&&command.name.endsWith(name)){
+    this.commandLabels.push({command,prefix:command.name.slice(0,-name.length),key});
+   }
   };
-  cmd('save-html','保存当前 HTML',c=>{const x=needSession();if(!x)return false;if(!c)void this.saveFile(x.f,x.s);return true;});
-  cmd('save-as','另存当前 HTML…',c=>{const x=needSession();if(!x)return false;if(!c)this.openSaveAs();return true;});
-  cmd('open-browser','在浏览器打开当前 HTML',c=>{const v=needSession()?needView():null;if(!v)return false;if(!c)v.openCurrentInBrowser();return true;});
-  this.addCommand({id:'show-panel',name:'显示 HTML 侧栏',callback:()=>{void this.showPanel(true);}});
-  cmd('toggle-mode','切换预览 / 编辑',c=>{const v=needView();if(!v)return false;if(!c)v.setMode(v.mode==='edit'?'preview':'edit');return true;});
-  cmd('toggle-source','切换源码模式',c=>{const v=needView();if(!v)return false;if(!c)v.setMode(v.mode==='source'?'preview':'source');return true;});
-  cmd('toggle-split','切换分栏',c=>{const v=needView();if(!v)return false;if(!c)v.setMode(v.mode==='split'?'preview':'split');return true;});
-  cmd('refresh-preview','刷新预览',c=>{const v=needView();if(!v)return false;if(!c)v.renderFrame(true);return true;});
-  cmd('zoom-reset','恢复 100% 缩放',c=>{const v=needView();if(!v)return false;if(!c){v.zoom=100;v.applyViewport();}return true;});
-  cmd('nav-back','后退',c=>{const v=needView();if(!v||!this.nav.canBack(v))return false;if(!c)v.goBack();return true;});
-  cmd('nav-forward','前进',c=>{const v=needView();if(!v||!this.nav.canForward(v))return false;if(!c)v.goForward();return true;});
-  cmd('undo','撤销',c=>this.moveHistory('undo',c));
-  cmd('redo','重做',c=>this.moveHistory('redo',c));
-  this.addCommand({id:'draft-manager',name:'打开草稿管理',callback:()=>{new DraftManagerModal(this.t,this.drafts,path=>{void this.app.workspace.openLinkText(path,'',false);},this.app,()=>this.settings).open();}});
-  cmd('conflict-manager','打开冲突处理',c=>{const x=needSession();if(!x||x.s.contentState!=='conflict')return false;if(!c)this.openConflict();return true;});
-  cmd('copy-page-link','复制当前 HTML 页面链接',c=>{const x=needSession();if(!x)return false;if(!c)this.commandCopyPageLink();return true;});
-  cmd('copy-section-link','复制当前章节链接',c=>{const x=needSession();if(!x)return false;if(!c)this.commandCopySectionLink();return true;});
-  cmd('insert-embed','插入 HTML 嵌入',c=>{const md=this.app.workspace.getActiveViewOfType(MarkdownView);if(!md)return false;if(!c)this.commandInsertEmbed();return true;});
-  cmd('locate-source','定位到源码',c=>{const sel=(window as unknown as {htmlAtelierSelection?:SelectionInfo|null}).htmlAtelierSelection;const x=needSession();if(!x||sel?.offset===undefined)return false;if(!c)this.activeHtmlView()?.locateInSource(sel.offset);return true;});
-  this.addCommand({id:'disable-sidebar-auto',name:'关闭全部侧栏自动行为',callback:()=>{
+  const cmd=(id:string,key:TranslationKey,run:(checking:boolean)=>boolean)=>{
+   register(key,{id,checkCallback:guardCommand(run)});
+  };
+  cmd('save-html','cmdSaveHtml',c=>{const x=needSession();if(!x)return false;if(!c)void this.saveFile(x.f,x.s);return true;});
+  cmd('save-as','menuSaveAs',c=>{const x=needSession();if(!x)return false;if(!c)this.openSaveAs();return true;});
+  cmd('open-browser','menuOpenBrowserCurrent',c=>{const v=needSession()?needView():null;if(!v)return false;if(!c)v.openCurrentInBrowser();return true;});
+  register('cmdShowPanel',{id:'show-panel',callback:()=>{void this.showPanel(true);}});
+  cmd('toggle-mode','cmdToggleMode',c=>{const v=needView();if(!v)return false;if(!c)v.setMode(v.mode==='edit'?'preview':'edit');return true;});
+  cmd('toggle-source','cmdToggleSource',c=>{const v=needView();if(!v)return false;if(!c)v.setMode(v.mode==='source'?'preview':'source');return true;});
+  cmd('toggle-split','cmdToggleSplit',c=>{const v=needView();if(!v)return false;if(!c)v.setMode(v.mode==='split'?'preview':'split');return true;});
+  cmd('refresh-preview','tbRefresh',c=>{const v=needView();if(!v)return false;if(!c)v.renderFrame(true);return true;});
+  cmd('zoom-reset','tbZoomReset',c=>{const v=needView();if(!v)return false;if(!c){v.zoom=100;v.applyViewport();}return true;});
+  cmd('nav-back','tbBack',c=>{const v=needView();if(!v||!this.nav.canBack(v))return false;if(!c)v.goBack();return true;});
+  cmd('nav-forward','tbForward',c=>{const v=needView();if(!v||!this.nav.canForward(v))return false;if(!c)v.goForward();return true;});
+  cmd('undo','panelUndo',c=>this.moveHistory('undo',c));
+  cmd('redo','panelRedo',c=>this.moveHistory('redo',c));
+  register('menuDraftManager',{id:'draft-manager',callback:()=>{new DraftManagerModal(this.t,this.drafts,path=>{void this.app.workspace.openLinkText(path,'',false);},this.app,()=>this.settings).open();}});
+  cmd('conflict-manager','menuConflict',c=>{const x=needSession();if(!x||x.s.contentState!=='conflict')return false;if(!c)this.openConflict();return true;});
+  cmd('copy-page-link','menuCopyPageLink',c=>{const x=needSession();if(!x)return false;if(!c)this.commandCopyPageLink();return true;});
+  cmd('copy-section-link','menuCopySectionLink',c=>{const x=needSession();if(!x)return false;if(!c)this.commandCopySectionLink();return true;});
+  cmd('insert-embed','commandInsertEmbed',c=>{const md=this.app.workspace.getActiveViewOfType(MarkdownView);if(!md)return false;if(!c)this.commandInsertEmbed();return true;});
+  cmd('locate-source','sourceLocateSource',c=>{const sel=(window as unknown as {htmlAtelierSelection?:SelectionInfo|null}).htmlAtelierSelection;const x=needSession();if(!x||sel?.offset===undefined)return false;if(!c)this.activeHtmlView()?.locateInSource(sel.offset);return true;});
+  register('menuDisableSidebar',{id:'disable-sidebar-auto',callback:()=>{
    const patch=this.sidebar.disableAllActions();
    this.settings={...this.settings,...patch};
    void this.saveData(this.buildPluginData());

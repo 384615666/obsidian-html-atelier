@@ -2,7 +2,7 @@
 // index.ts 以 re-export 保持既有导入路径不变。
 export interface EmbedParams {path:string|null; height:number|'auto'; width:number|'auto'; anchor:string|null; toolbar:boolean}
 
-export function parseEmbedParams(src:string):{params:EmbedParams|null; error:string|null} {
+export function parseEmbedParams(src:string,t?:import('../i18n').Translator):{params:EmbedParams|null; error:string|null} {
  const params:EmbedParams={path:null,height:'auto',width:'auto',anchor:null,toolbar:true};
  const unknown:string[]=[];
  for(const lineRaw of src.split(/\r?\n/)){
@@ -27,8 +27,8 @@ export function parseEmbedParams(src:string):{params:EmbedParams|null; error:str
   else if(key==='toolbar')params.toolbar=/^(true|yes|on|1)$/i.test(value);
   else unknown.push(line);
  }
- if(unknown.length)return {params:null,error:`未知参数: ${unknown.join(', ')}`};
- if(!params.path)return {params:null,error:'缺少 path'};
+ if(unknown.length)return {params:null,error:t?t('embedUnknown',{keys:unknown.join(', ')}):`未知参数: ${unknown.join(', ')}`};
+ if(!params.path)return {params:null,error:t?t('embedNoPath'):'缺少 path'};
  return {params,error:null};
 }
 
