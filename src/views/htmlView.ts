@@ -39,7 +39,7 @@ export interface SelectionInfo {
 export interface ViewCallbacks {
  getSession(file:TFile):Promise<DocumentSession>;
  save(file:TFile,session:DocumentSession):Promise<boolean>;
- onSessionEdited(file:TFile,session:DocumentSession):void;
+ onSessionEdited(file:TFile,session:DocumentSession,sourceEdit:boolean):void;
  onSelectChanged(sel:SelectionInfo|null,session:DocumentSession|null):void;
  onHoverStatus(text:string|null):void;
  nav:NavigationService;
@@ -190,15 +190,19 @@ export class HtmlFileView extends FileView {
  async onLoadFile(file:TFile){
   // 同一视图直接重载时宿主未必先发 onUnloadFile。旧编辑器不能留在
   // 被 mountMain 移除的 DOM 上,此前的防抖任务也只能属于旧文档。
+  const token=++this.loadToken;
   if(this.sourceEditor){
+   if(this.hasPendingSource()&&this.session?.saveFinished)await this.session.saveFinished;
+   if(token!==this.loadToken)return;
    this.flushSourceSync(false);
    this.cancelSourceSync();
    this.detachSource();
   }
-  const token=++this.loadToken;
+  this.session=null;
+  this.selected=null;
   try{
    const s=await this.callbacks.getSession(file);
-   if(token!==this.loadToken)return;
+   if(token!==this.loadToken||file.path!==s.filePath)return;
    this.session=s;
    this.lastSession=s;
    this.lastFile=file;
@@ -231,6 +235,7 @@ export class HtmlFileView extends FileView {
    // 把一次纯 UI 刷新失败放大成"文件读不出来"(2026-11-13)。
    try{this.callbacks.onSelectChanged(null,s);}catch(e){console.error(e);}
   }catch(e){
+   if(token!==this.loadToken)return;
    console.error(e);
    this.contentEl.setText(this.callbacks.t('viewLoadFailed'));
   }
@@ -240,17 +245,20 @@ export class HtmlFileView extends FileView {
   // 切文件前先把待写的源码编辑提交给"它自己的会话":此刻 this.session 仍是旧文件的,
   // 编辑器里也还是旧文件的文本。不这样做,防抖窗口内的输入要么被写进新文件(旧缺陷),
   // 要么被直接丢弃(两者的取舍见审计复检 §3.13)。
+  const token=++this.loadToken;
+  if(this.hasPendingSource()&&this.session?.saveFinished)await this.session.saveFinished;
+  if(token!==this.loadToken)return;
   this.flushSourceSync(false);
-  ++this.loadToken;
   this.cancelSourceSync();
   this.detachSource();this.iframe=null;this.visibleFrame=null;this.session=null;this.selected=null;this.callbacks.onSelectChanged(null,null);
  }
  async onClose(){
+  if(this.hasPendingSource()&&this.session?.saveFinished)await this.session.saveFinished;
   this.captureScroll();this.flushSourceSync(false);this.cancelSourceSync();this.detachSource();
   // drafts.closeBehavior='ask':关闭视图时询问是否写入文件(keep 则只保留草稿)。
   // 两条路径都不丢内容:取消保存时草稿仍在。此前该设置无读取方(审计 round4 缺陷 38)。
   const session=this.session??this.lastSession;
-  const file=this.file??this.lastFile;
+  const file=this.session?this.file:this.lastFile;
   // 卸载(退出应用/禁用插件)时不询问:此时草稿由宿主的 onunload 尽最大努力提交
   if(session?.dirty&&file&&!this.callbacks.isUnloading()
    &&this.callbacks.settings().drafts.closeBehavior==='ask'
@@ -899,15 +907,17 @@ export class HtmlFileView extends FileView {
    console.error(e);
    return false;
   }
-  this.afterEdit();
+  this.afterEdit(kind==='source');
   return true;
  }
 
- private afterEdit(){
-  this.syncTextNodes();
-  this.applyChangeHighlights();
+ private afterEdit(sourceEdit=false){
+  if(!sourceEdit){
+   this.syncTextNodes();
+   this.applyChangeHighlights();
+  }
   this.refreshToolbar();
-  if(this.file&&this.session)this.callbacks.onSessionEdited(this.file,this.session);
+  if(this.file&&this.session)this.callbacks.onSessionEdited(this.file,this.session,sourceEdit);
  }
 
  // ---- 修改标记(editor.showChangeHighlights)----

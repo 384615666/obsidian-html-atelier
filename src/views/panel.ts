@@ -296,7 +296,7 @@ export class HtmlPanelView extends ItemView {
   if(!s)fileStatus=t('statusClean');
   else if(s.operation==='saving')fileStatus=t('statusSaving');
   else if(s.operation==='merging')fileStatus=t('statusMerging');
-  else if(s.contentState==='conflict')fileStatus=t('statusConflictDraft');
+  else if(s.contentState==='conflict')fileStatus=t('statusConflict');
   // 文件已被删除/重命名时要区别于"没有打开 HTML":两者此前共用一句提示,
   // 用户无法判断是没打开还是文件没了(审计复检 §3.23 M9)
   else if(s.contentState==='missing')fileStatus=t('statusFileMissing');
@@ -310,7 +310,7 @@ export class HtmlPanelView extends ItemView {
   // 内容:revision 与保存基准都未变且非强制时不重绘(保持输入焦点)。
   // 基准必须进键:保存只前移 baseSource、不动 revision,键里没有它时保存后的非强制
   // 刷新一律早退,「修改」清单还列着已写回的条目(宣传片 05 镜头实测)
-  const rev=s?`${s.revision}:${s.parsedRevision}:${s.baseHash}`:'';
+  const rev=s?`${s.revision}:${s.contentState}:${s.parsedRevision}:${s.baseHash}`:'';
   // 输入法组合中任何重绘都会打断候选词,一律推迟(见 composing 的说明)
   if(this.composing)return;
   if(!force&&s===this.lastRenderedSession&&rev===this.lastRenderedRev)return;
@@ -318,7 +318,7 @@ export class HtmlPanelView extends ItemView {
   // 输入框换掉——焦点与插入点全丢,结果是"敲了一个字母就再也打不进去"
   // (用户反馈 2026-09-14)。值本身由用户自己的输入维持,只需要同步派生状态;
   // 切标签(setTab)与外部变化等路径是 force=true,不受此限制。
-  if(!force&&this.isEditingInPane()){this.syncDerived();return;}
+  if(!force&&s===this.lastRenderedSession&&this.isEditingInPane()){this.syncDerived();return;}
   this.lastRenderedRev=rev;
   this.lastRenderedSession=s;
   this.derivedSyncs=[];
@@ -442,6 +442,7 @@ export class HtmlPanelView extends ItemView {
   syncRestore();
   this.derivedSyncs.push(syncRestore);
   restore.addEventListener('click',()=>{
+   if(this.callbacks.getActiveSession()?.session!==s)return;
    const base=baseAt();const live=liveSeg();
    if(!base||!live)return;
    // 直接按源偏移恢复:live 就是当前工作稿里该文字节点的区间(与 commit 同理,
@@ -473,6 +474,7 @@ export class HtmlPanelView extends ItemView {
  }
 
  private commitSegmentEdit(s:DocumentSession,segmentId:string,newText:string){
+  if(this.callbacks.getActiveSession()?.session!==s)return;
   // 旧文本必须从**当前工作稿**现取,不能用表单构建时的快照:输入期间面板不逐键
   // 重建表单,快照会过期,按过期前缀替换会在末尾留下尾巴(实测会复制出字符)
   const live=parseDocument(s.workingSource).segments.find(x=>x.id===segmentId);
@@ -525,6 +527,7 @@ export class HtmlPanelView extends ItemView {
   ta.value=c.logical;
   wrap.createDiv({cls:'html-atelier-hint',text:t('formParagraphHint')});
   ta.addEventListener('change',()=>{
+   if(this.callbacks.getActiveSession()?.session!==s)return;
    const oldLogical=c.logical;
    const newLogical=ta.value;
    if(oldLogical===newLogical)return;
@@ -576,6 +579,7 @@ export class HtmlPanelView extends ItemView {
   updateResolved();
   hrefInput.addEventListener('input',updateResolved);
   const commitHref=()=>{
+   if(this.callbacks.getActiveSession()?.session!==s)return;
    if(!href){ // 无 href 属性:在标签名后插入
     const insert=el.startTagStart+2;
     this.callbacks.applyTextPatch({start:insert,end:insert,expected:'',replacement:` href="${escapeAttrValue(hrefInput.value,'"')}"`});
@@ -603,6 +607,7 @@ export class HtmlPanelView extends ItemView {
    const ta=wrap.createEl('textarea',{cls:'html-atelier-textarea',attr:{rows:'2','aria-label':t('formLinkText')}});
    ta.value=textSeg.text;
    ta.addEventListener('change',()=>{
+    if(this.callbacks.getActiveSession()?.session!==s)return;
     const idx2=new SourceIndex(s.workingSource);
     const cur=idx2.nodes.find((n):n is TextNodeInfo=>n.kind==='text'&&n.start===textSeg.start);
     if(cur&&cur.raw!==ta.value)this.callbacks.applyTextPatch({start:cur.start,end:cur.end,expected:cur.raw,replacement:escapeText(ta.value)});
@@ -670,6 +675,7 @@ export class HtmlPanelView extends ItemView {
    void warn;
    const single=wrap.createEl('button',{attr:{'type':'button'},text:t('formImageReplaceSingle')});
    single.addEventListener('click',()=>{
+    if(this.callbacks.getActiveSession()?.session!==s)return;
     const src2=this.callbacks.getActiveSession()?.session.workingSource??'';
     const patches:import('../core/patch').TextPatch[]=[];
     // 删除整个属性的区间计算在 panelHelpers.planSrcsetRemoval(纯函数):
@@ -686,6 +692,7 @@ export class HtmlPanelView extends ItemView {
  }
 
  private commitAttr(s:DocumentSession,index:SourceIndex,elId:number,attrName:string,attr:AttrInfo|undefined,value:string){
+  if(this.callbacks.getActiveSession()?.session!==s)return;
   const el=index.nodes.find(n=>n.kind==='element'&&n.id===elId);
   if(!el||el.kind!=='element')return;
   if(attr&&attr.hasEqual){
@@ -832,6 +839,7 @@ export class HtmlPanelView extends ItemView {
  }
 
  private restoreItem(s:DocumentSession,item:{id:string; before:string; after:string; start:number; end:number; raw:string}){
+  if(this.callbacks.getActiveSession()?.session!==s)return;
   const idx=new SourceIndex(s.workingSource);
   const node=idx.nodes.find((n):n is TextNodeInfo=>n.kind==='text'&&n.start===item.start&&n.raw===item.raw);
   // 基准段必须按对齐取(id 跨解析不稳定,错位后会把别的段落的原文写进本段落)

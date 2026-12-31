@@ -84,7 +84,7 @@ export class DraftStore {
   const final=this.fullPath(name);
   const temp=`${final}.tmp`;
   // 旧 revision 防护(audit/drafts 2.6):磁盘上已有更新 revision 时拒绝本次写入。
-  const existing=await this.readNameBest(name,sealed.filePath);
+  const existing=await this.readNameBest(name,sealed.filePath,true);
   if(existing&&existing.revision>sealed.revision)
    throw new Error(`草稿写入被拒绝:磁盘上已有更新 revision(${existing.revision} > ${sealed.revision})`);
   const text=JSON.stringify(sealed);
@@ -96,6 +96,8 @@ export class DraftStore {
   if(!roundTrip||roundTrip.checksum!==sealed.checksum)
    throw new Error('草稿临时文件校验失败，保留上一份有效快照');
   await this.adapter.write(final,text);
+  // 适配器可能在写入不完整时仍返回成功。验证正式副本后才能删除唯一的好副本。
+  if(await this.adapter.read(final)!==text)throw new Error('草稿正式文件校验失败,保留临时副本');
   if(this.adapter.remove)await this.adapter.remove(temp).catch(()=>{});
  }
 
@@ -103,18 +105,29 @@ export class DraftStore {
  // 模块注释承诺"两份副本中取 revision 较新的有效者",而 loadDraft 此前只读正式文件、
  // 失败才回退,与 listDrafts 的判定**相反** —— 于是管理器展示新草稿、打开文件却还原旧内容,
  // 用户最新一段工作被静默丢弃(审计报告 5 N1)。两条路径现在共用这一个读取器。
- private async readNameBest(baseName:string,expectedFilePath?:string):Promise<DraftRecordV2|null> {
+ private async readRecord(path:string){
+  let text:string;
+  try{text=await this.adapter.read(path);}
+  catch(e){
+   if(isNotFound(e))return null;
+   throw e; // 权限或 I/O 失败不能作为“无草稿”继续写入
+  }
+  try{return verifyDraftRecord(JSON.parse(text));}
+  catch{return null;} // 撕裂写仍可由另一份有效副本恢复
+ }
+
+ private async readNameBest(baseName:string,expectedFilePath?:string,mutating=false):Promise<DraftRecordV2|null> {
   const final=this.fullPath(baseName);
   let best:DraftRecordV2|null=null;
   for(const p of [final,`${final}.tmp`]){
-   try{
-    const r=verifyDraftRecord(JSON.parse(await this.adapter.read(p)));
-    if(!r)continue;
-    // 按路径恢复时,记录的设备和完整路径必须与请求一致。必须在这里过滤,
-    // 否则一份"别人的"记录会在 .tmp 里遮蔽本路径的完好正式文件。
-    if(expectedFilePath!==undefined&&(r.deviceId!==this.deviceId||r.filePath!==expectedFilePath))continue;
-    if(!best||r.revision>best.revision)best=r;
-   }catch{/* 单份缺失或损坏:另一份可用即可(audit/drafts 2.1/2.2) */}
+   const r=await this.readRecord(p);
+   if(!r)continue;
+   if(expectedFilePath!==undefined&&(r.deviceId!==this.deviceId||r.filePath!==expectedFilePath)){
+    // 同步工具可能把有效备份移到错误的名字。读取时忽略,写入或删除前拒绝整次操作。
+    if(mutating)throw new Error('草稿设备或路径与目标不符');
+    continue;
+   }
+   if(!best||r.revision>best.revision)best=r;
   }
   return best;
  }
@@ -132,7 +145,7 @@ export class DraftStore {
    const arr=Array.isArray(raw)?raw:(raw?.files??[]);
    // 真实 DataAdapter.list 返回完整路径;归一化为文件名(测试桩返回裸名)
    names=arr.map(p=>p.startsWith(`${this.dir}/`)?p.slice(this.dir.length+1):p);
-  }catch{return {records,broken};}
+  }catch(e){if(isNotFound(e))return {records,broken};throw e;}
   if(!names.length)return {records,broken};
   // 只有 <name>.json.tmp 的草稿此前完全不出现在清单里:撕裂写之后 loadDraft 会读它,
   // 清单却看不见、也删不掉(审计 round4 BUG 20)。按"草稿名"去重后走同一个 readNameBest,
@@ -157,7 +170,9 @@ export class DraftStore {
  }
 
  private async removeFiles(filePath:string):Promise<void> {
-  const final=this.fullPath(this.fileName(filePath));
+  const name=this.fileName(filePath);
+  await this.readNameBest(name,filePath,true);
+  const final=this.fullPath(name);
   // 撕裂写留下的 <final>.tmp 也要删:loadDraft 会回退读它,只删正式文件会让
   // 已丢弃的草稿在下次打开时重新出现(A29 关闭即 flush 的语义要求彻底清除)。
   for(const p of [final,`${final}.tmp`]){

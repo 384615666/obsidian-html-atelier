@@ -49,6 +49,8 @@ export class DocumentSession {
  index:unknown=null;
  baseHash:string;
  private pendingExternal=false;
+ // 视图关闭时若保存尚在进行,先等锁释放,才能提交保存期间新输入的内容。
+ saveFinished:Promise<void>|null=null;
  // 保存/合并期间收到过外部变化时为 true；宿主必须在操作结束后读取磁盘并补发 externalChange。
  get hasQueuedExternal(){return this.pendingExternal;}
 
@@ -82,7 +84,7 @@ export class DocumentSession {
 
  undo(){return this.guardedMove(()=>this.controller.undo());}
  redo(){return this.guardedMove(()=>this.controller.redo());}
- private guardedMove(move:()=>{source:string}){
+ private guardedMove(move:()=>ReturnType<TransactionController['undo']>){
   if(this.operation!=='idle')throw new Error('当前正在保存或合并，撤销/重做暂时禁用');
   if(this.contentState==='missing')throw new Error('原文件已删除，历史不可用');
   const result=move();
@@ -106,6 +108,8 @@ export class DocumentSession {
   if(this.contentState==='missing')return {result:'missing'};
   if(!this.dirty)return {result:'clean'};
   this.operation='saving';this.lastError=null;
+  let finish!:()=>void;
+  this.saveFinished=new Promise<void>(resolve=>{finish=resolve;});
   try{
    const outcome=await io.process(current=>current===this.baseSource?this.workingSource:null);
    if(outcome==='written'){
@@ -119,6 +123,8 @@ export class DocumentSession {
    return {result:'io-error'};
   }finally{
    this.operation='idle';
+   this.saveFinished=null;
+   finish();
    // 注意:这里**不能**清 pendingExternal。保存期间排队的外部变化必须由宿主在保存
    // 结束后读取磁盘补发;在此清除会让"排队"实际上被丢弃,会话随后自认与磁盘同步,
    // 下一次保存就把对方版本覆盖掉(审计 round4 BUG 21)。

@@ -165,5 +165,86 @@ export async function checkSourceEditor(page){
   return [during,v.session.baseSource===base,v.session.workingSource==='拼'+base,h.files.get(v.file.path)];
  });
  assert.deepEqual(queued,[[true,'conflict',true,true],true,true,'remote']);
+
+ await page.reload();
+ await page.waitForFunction(()=>window.ready);
+ const lines=await page.evaluate(async()=>{
+  const h=window.harness,v=h.main.view,src='<p>甲</p>\r\n<p>middle</p>\n<p>end</p>\r\n';
+  const f=new window.TFileCtor('demo/eol.html');
+  h.files.set(f.path,src);v.file=f;await v.onLoadFile(f);
+  v.setMode('split');
+  const cm=v.sourceEditor.view;
+  cm.dispatch({changes:{from:0,insert:'<h2>新标题</h2>\n'}});
+  await h.plugin.saveFile(f,v.session);
+  return [h.files.get(f.path),v.sourceEditor.getDoc(),v.session.baseSource];
+ });
+ assert.deepEqual(lines,Array(3).fill('<h2>新标题</h2>\r\n<p>甲</p>\r\n<p>middle</p>\n<p>end</p>\r\n'));
+ const heading=()=>window.harness.main.view.visibleFrame?.contentDocument?.querySelector('h2')?.textContent;
+ await page.waitForFunction(heading);
+ await page.evaluate(()=>window.harness.plugin.moveHistory('undo'));
+ await page.waitForFunction(()=>!window.harness.main.view.visibleFrame.contentDocument.querySelector('h2'));
+ await page.evaluate(()=>window.harness.plugin.moveHistory('redo'));
+ await page.waitForFunction(heading);
+
+ // 慢保存中继续打字,随即切文件:第二笔输入留在原会话草稿,不能写入新目标。
+ const unloading=await page.evaluate(async()=>{
+  const h=window.harness,v=h.main.view,old=v.session,file=v.file;
+  let release;
+  const process=h.plugin.app.vault.process;
+  h.plugin.app.vault.process=async(...args)=>{
+   await new Promise(resolve=>{release=resolve;});
+   return process(...args);
+  };
+  const type=insert=>v.sourceEditor.view.dispatch({changes:{from:0,insert}});
+  type('first');
+  const save=h.plugin.saveFile(file,old);
+  type('second');
+  const unload=v.onUnloadFile();
+  release();
+  await Promise.all([save,unload]);
+  v.file=h.file;await v.onLoadFile(h.file);
+  await h.plugin.drafts.flush(old);
+  const record=await h.plugin.drafts.storeRef.loadDraft(file.path);
+  return [h.files.get(file.path),old.workingSource,record?.workingSource,v.session.source===h.source];
+ });
+ assert.deepEqual(unloading,['first'+lines[0],'secondfirst'+lines[0],'secondfirst'+lines[0],true]);
+
+ // 比较窗口仍打开时同一叶子切到了另一个脏文档,应用只提交原来的合并。
+ await page.reload();
+ await page.waitForFunction(()=>window.ready);
+ const modal=await page.evaluate(async()=>{
+  const h=window.harness,p=h.plugin,v=h.main.view;
+  const load=async(path,source)=>{
+   const f=new window.TFileCtor(path);h.files.set(path,source);v.file=f;
+   await v.onLoadFile(f);v.setMode('source');return f;
+  };
+  const a=await load('demo/a.html','one\ntwo\nthree\n');
+  const type=insert=>v.sourceEditor.view.dispatch({changes:{from:0,insert}});
+  type('local-');v.flushSourceSync();
+  h.files.set(a.path,'one\ntwo\nremote\n');
+  await p.saveFile(a,v.session);
+  const bar=!!document.querySelector('.html-atelier-conflictbar');
+  const status=document.querySelector('.html-atelier-statusfile').textContent;
+  p.openConflict();
+  const b=await load('demo/b.html','B');
+  type('new-');v.flushSourceSync();
+  document.querySelector('.html-atelier-mergechunks + .html-atelier-btnrow .html-atelier-savebtn').click();
+  await new Promise(resolve=>setTimeout(resolve,0));
+  return [bar,status,h.files.get(a.path),h.files.get(b.path),v.session.source];
+ });
+ assert.deepEqual(modal,[true,'存在外部冲突','local-one\ntwo\nremote\n','B','new-B']);
+
+ // 采用磁盘版本时 I/O 期间又有编辑:不能用过期决定放弃它。
+ const adopted=await page.evaluate(async()=>{
+  const h=window.harness,p=h.plugin,v=h.main.view;
+  v.session.contentState='conflict';
+  let release;
+  p.app.vault.read=()=>new Promise(resolve=>{release=resolve;});
+  const adopting=p.adoptDiskFor(v.file,v.session);
+  v.sourceEditor.view.dispatch({changes:{from:0,insert:'late-'}});
+  release('other');
+  return [await adopting,v.session.source,v.sourceEditor.getDoc(),v.session.contentState];
+ });
+ assert.deepEqual(adopted,[false,'late-new-B','late-new-B','conflict']);
  console.log('Source editor checks passed: mode defaults, sidebar targeting, immediate save/save-as, undo/redo, saved-only browser, IME, shared files, external edits.');
 }

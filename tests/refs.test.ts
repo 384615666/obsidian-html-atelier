@@ -219,3 +219,17 @@ test('A17 正则:恰好用满上限不算截断(BUG 30)',()=>{
  assert.equal(runRegexpSearch('abc','x*','g',4,10000).truncated,false);
  assert.equal(runRegexpSearch('abc','x*','g',3,10000).truncated,true);
 });
+
+test('F17 批量命中与逐路径判定一致,覆盖直接、间接、缺失与非资源路径的组合',async()=>{
+ const page='<link href="base.css"><img srcset="img.png 1x, img2.png 2x"><a href="other.html">Link</a>';
+ const css=new Map([['docs/base.css','@import "sub/x.CSS";'],['docs/sub/x.CSS','@import "../base.css";div{background:url(../bg.png)}']]);
+ const read=async(p:string)=>css.get(p)??null;
+ const paths=['docs/base.css','docs/sub/x.CSS','docs/bg.png','docs/img2.png','docs/other.html','missing.css'];
+ const single=await Promise.all(paths.map(p=>isPageDependency(p,page,'docs/p.html',read)));
+ assert.deepEqual(single,[true,true,true,true,false,false]);
+ for(let mask=0;mask<1<<paths.length;mask++){
+  const changed=new Set(paths.filter((_,i)=>mask&(1<<i)));
+  const batch=await isPageDependency(changed,page,'docs/p.html',read);
+  assert.equal(batch,single.some((hit,i)=>hit&&changed.has(paths[i])));
+ }
+});

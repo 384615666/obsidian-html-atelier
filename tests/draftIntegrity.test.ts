@@ -303,3 +303,91 @@ test('草稿管理器:同一路径的其他设备草稿只读,打开和丢弃仅
  assert.equal((await other.loadDraft(file.path))?.workingSource,'A'+base);
  assert.equal(disk.writes,0);
 });
+
+test('切换文件中即使两份磁盘文本相同,旧会话也不能写入新文件',async t=>{
+ const {plugin,session,disk,file}=await host(t);
+ edit(session,'A only');
+ const target={...file,path:'b.html'} as TFile;
+ assert.equal(await plugin.saveFile(target,session),false);
+ assert.equal(disk.writes,0);
+ assert.equal(disk.text,base);
+});
+
+test('改名发生在读取期间:不复用旧路径挂起的会话,按新路径重新恢复',async t=>{
+ const {plugin,vault,file,rename}=await host(t);
+ plugin.sessions.clear();
+ const read=gate();
+ let first=true;
+ vault.read=async()=>{if(first){first=false;await read.wait();return 'stale';}return 'fresh';};
+ const loading=plugin.getSession(file);
+ rename('new.html');
+ read.release();
+ const loaded=await loading;
+ assert.equal(loaded.source,'fresh');
+ assert.equal(loaded.filePath,'new.html');
+ const old=await plugin.getSession({...file,path:'a.html'} as TFile);
+ assert.equal(old.filePath,'a.html');
+ assert.notEqual(old,loaded);
+});
+
+test('读草稿遇到 I/O 错误不能假装没有草稿或覆盖未读取的备份',async t=>{
+ const {plugin,session,adapter,drafts,file,files}=await host(t);
+ edit(session,'unsaved');
+ await drafts.flush(session);
+ plugin.sessions.clear();
+ const before=[...files];
+ adapter.read=async()=>{throw Object.assign(new Error('read failed'),{code:'EIO'});};
+ await assert.rejects(plugin.getSession(file),/read failed/);
+ edit(session,'new');
+ await drafts.flush(session);
+ assert.equal(session.draftStatus,'failed');
+ assert.deepEqual([...files],before);
+});
+
+test('磁盘已经等于草稿时重开不制造冲突,后续草稿仍可写',async t=>{
+ const {plugin,session,drafts,disk,file,store}=await host(t);
+ edit(session,'saved');
+ await drafts.flush(session);
+ disk.text=session.source;
+ plugin.sessions.clear();
+ const restored=await plugin.getSession(file);
+ assert.equal(restored.contentState,'clean');
+ assert.equal(restored.dirty,false);
+ edit(restored,'second');
+ await drafts.flush(restored);
+ assert.equal((await store.loadDraft(file.path))?.workingSource,restored.source);
+});
+
+test('管理器丢弃本机备份后卸载不能复活,新编辑仍可备份',async t=>{
+ const {plugin,session,drafts,file,store}=await host(t);
+ edit(session,'unsaved');
+ await drafts.flush(session);
+ await drafts.discardMany([file.path]);
+ plugin.onunload();
+ assert.equal(await store.loadDraft(file.path),null);
+ assert.equal(session.source,'unsaved'+base);
+ edit(session,'again');
+ await drafts.flush(session);
+ assert.equal((await store.loadDraft(file.path))?.workingSource,session.source);
+});
+
+test('读盘检查期间有新输入或原会话已失效,过期合并不能改变工作稿与基准',async t=>{
+ const {plugin,session,file,disk,vault}=await host(t);
+ edit(session,'local');
+ disk.text='remote';
+ session.externalChange(disk.text);
+ const state=plugin.merge.openState(session,disk.text);
+ const pause=gate();
+ vault.read=async()=>{await pause.wait();return disk.text;};
+ const applying=plugin.merge.apply(file,session,state,'stale');
+ await pause.entered;
+ edit(session,'late');
+ pause.release();
+ assert.equal(await applying,'expired');
+ const current=plugin.merge.openState(session,disk.text);
+ assert.equal(await plugin.merge.apply(file,session,current,'wrong session',()=>false),'expired');
+ assert.equal(session.workingSource,'latelocal'+base);
+ assert.equal(session.baseSource,base);
+ assert.equal(session.contentState,'conflict');
+ assert.equal(disk.writes,0);
+});

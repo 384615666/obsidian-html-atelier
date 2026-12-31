@@ -21,4 +21,5 @@ jobs:
       - run: npm ci --ignore-scripts --registry=https://registry.npmjs.org/ --replace-registry-host=always --no-audit --no-fund
       - run: npm run check
       - run: npm test
+      - run: npm run lint
       - run: npm run build

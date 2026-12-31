@@ -20,6 +20,8 @@ export function getDeviceId():string {
 
 export class DraftsService {
  private store:DraftStore;
+ // 管理器只丢弃备份,保留编辑中的内容。卸载不应重新创建刚丢弃的同一版本。
+ private discarded=new WeakMap<DocumentSession,number>();
  private timers=new Map<string,{timer:number; firstAt:number}>();
  // 磁盘顺序由 DraftStore 保证。只有最后一次请求可以更新状态(保存清理不改变 revision)。
  private latest=new Map<string,Promise<void>>();
@@ -82,6 +84,7 @@ export class DraftsService {
   if(renamedFrom)this.cancelPending(renamedFrom);
   this.cancelPending(filePath);
   if(!this.settings().drafts.enabled){session.draftStatus='disabled';this.emitStatus();return;}
+  if(!renamedFrom&&this.discarded.get(session)===session.revision)return;
   if(!session.dirty&&session.contentState!=='conflict'){
    await this.track(filePath,session,this.store.removeDraft(filePath,renamedFrom),'idle');
    return;
@@ -96,11 +99,13 @@ export class DraftsService {
 
  // 恢复时沿用原始 Base 和单调 revision,并与宿主打开文件时的同一份磁盘快照比较。
  async recover(file:TFile,disk?:string){
-  const record=await this.store.loadDraft(file.path).catch(()=>null);
+  const record=await this.store.loadDraft(file.path);
   if(!record)return null;
   const {baseSource,workingSource,revision}=record;
-  const conflict=(disk??await this.app.vault.read(file))!==baseSource;
-  return {baseSource,workingSource,conflict,revision};
+  const remote=disk??await this.app.vault.read(file);
+  // 保存完成但清理失败时留在磁盘上的同文备份,无需再次解决冲突。
+  if(remote===workingSource)return {baseSource:remote,workingSource,conflict:false,revision};
+  return {baseSource,workingSource,conflict:remote!==baseSource,revision};
  }
 
  // 同步入队,不在删除前另行 await:之后到来的新编辑应排在删除之后,不能被清理吞掉。
@@ -114,7 +119,12 @@ export class DraftsService {
 
  // F23:批量丢弃(只删草稿,不删原文件)
  async discardMany(paths:string[]):Promise<{ok:string[]; failed:string[]}>{
-  const deleted=await Promise.all(paths.map(p=>this.clearDraft(p)));
+  const deleted=await Promise.all(paths.map(async p=>{
+   const session=this.sessionFor?.(p),revision=session?.revision;
+   const ok=await this.clearDraft(p,session);
+   if(ok&&session&&session.revision===revision)this.discarded.set(session,revision);
+   return ok;
+  }));
   return {ok:paths.filter((_,i)=>deleted[i]),failed:paths.filter((_,i)=>!deleted[i])};
  }
 }

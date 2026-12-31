@@ -79,7 +79,7 @@ export class ConflictModal extends Modal {
  constructor(private t:Translator,private file:TFile,private session:DocumentSession,
   private merge:MergeService,private onApplied:()=>void,
   private commit:()=>Promise<'written'|'conflict'|'missing'|'io-error'>,
-  private adopt:()=>Promise<boolean>,app:App){super(app);}
+  private adopt:()=>Promise<boolean>,app:App,private stillCurrent:()=>boolean){super(app);}
 
  async onOpen(){
   const {contentEl}=this;
@@ -87,6 +87,7 @@ export class ConflictModal extends Modal {
   contentEl.createEl('h3',{text:this.t('conflictTitle')});
   const remote=await this.merge.readDisk(this.file);
   if(remote===null){contentEl.setText(this.t('linkTargetMissing'));return;}
+  this.choices.clear();
   this.state=this.merge.openState(this.session,remote);
   this.render(remote);
  }
@@ -137,7 +138,7 @@ export class ConflictModal extends Modal {
     const choice=this.choices.get(i)??'local';
     return choice==='local'?c.localText??c.text:choice==='remote'?c.remoteText??c.text:choice;
    }).join('');
-   const outcome=await this.merge.apply(this.file,this.session,this.state!,merged);
+   const outcome=await this.merge.apply(this.file,this.session,this.state!,merged,this.stillCurrent);
    if(outcome==='applied'){
     // 应用成功只是"进了会话内存"。必须真的写盘,并且如实报告结果;写盘前宿主会先落一份
     // 草稿,所以即使写盘失败/冲突,已解决的合并也不会丢(审计 round4 BUG 4 + BUG 5)。
@@ -155,6 +156,7 @@ export class ConflictModal extends Modal {
   const adopt=buttons.createEl('button',{attr:{'type':'button'},text:this.t('conflictUseDiskVersion')});
   adopt.addEventListener('click',()=>{void (async()=>{
    // 宿主侧负责 try/catch 与清草稿;这里只据结果决定是否关闭,避免未捕获异常把弹窗卡住
+   if(!this.stillCurrent()||this.merge.isExpired(this.session,this.state!)){new Notice(this.t('conflictExpired'));return;}
    if(await this.adopt())this.close();
   })();});
   const cancel=buttons.createEl('button',{attr:{type:'button'},text:this.t('conflictCancel')});
@@ -197,9 +199,12 @@ export class DraftManagerModal extends Modal {
  private listEl!:HTMLElement;
 
  private async render(){
-  const {records}=await this.drafts.list();
-  this.listEl.empty();
   const t=this.t;
+  const listed=await this.drafts.list().catch(()=>null);
+  this.listEl.empty();
+  if(!listed){this.listEl.setText(t('noticeDraftReloadFailed'));return;}
+  const {records,broken}=listed;
+  if(broken.length)this.listEl.createDiv({cls:'html-atelier-warn',text:t('noticeDraftReloadFailed')});
   this.renderStorageWarning(records);
   const shown=records.filter(r=>r.filePath.toLowerCase().includes(this.filter));
   if(!shown.length){this.listEl.createDiv({cls:'html-atelier-panelnote',text:t('draftManagerEmpty')});return;}
@@ -213,13 +218,13 @@ export class DraftManagerModal extends Modal {
    else if(!canOpen)status=t('draftManagerStatusMissing');
    else{
     const disk=await this.app.vault.cachedRead(file).catch(()=>null);
-    status=disk!==null&&disk!==record.baseSource?t('draftManagerStatusConflict'):t('draftManagerStatusNormal');
+    status=disk===null?t('noticeDraftReloadFailed'):disk!==record.baseSource&&disk!==record.workingSource?t('draftManagerStatusConflict'):t('draftManagerStatusNormal');
    }
    const row=this.listEl.createDiv({cls:'html-atelier-row html-atelier-draftrow'});
    const check=row.createEl('input',{attr:{type:'checkbox','aria-label':local?filePath:`${filePath} · ${status}`}});
    check.disabled=!local;
    check.value=local?filePath:'';
-   row.createSpan({text:`${filePath} · ${record.workingSource.length}B`});
+   row.createSpan({text:`${filePath} · ${utf8Bytes(record.workingSource)}B`});
    row.createSpan({cls:'html-atelier-badge',text:status});
    const open=row.createEl('button',{attr:{type:'button'},text:t('draftManagerOpen')});
    open.disabled=!canOpen;

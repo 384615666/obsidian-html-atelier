@@ -121,12 +121,17 @@ export default class HtmlAtelier extends Plugin {
   return {
    getSession:(file:TFile)=>this.getSession(file),
    save:(file:TFile,session:DocumentSession)=>this.saveFile(file,session),
-   onSessionEdited:(_file:TFile,session:DocumentSession)=>{
-    for(const v of this.htmlViews())if(v.session===session)v.syncSourceFromSession();
+   onSessionEdited:(_file:TFile,session:DocumentSession,sourceEdit:boolean)=>{
+    for(const v of this.htmlViews())if(v.session===session){
+     // 源码可增删标签与样式,仅按文字 id 更新会把新文字填到旧元素。
+     if(sourceEdit)v.renderFrame(true);
+     else v.syncSourceFromSession();
+    }
     this.drafts.scheduleSave(session);
     this.refreshPanels();
    },
-   onSelectChanged:(sel:SelectionInfo|null)=>{
+   onSelectChanged:(sel:SelectionInfo|null,session:DocumentSession|null)=>{
+    if(session&&this.activeHtmlView()?.session!==session)return;
     (window as unknown as {htmlAtelierSelection?:SelectionInfo|null}).htmlAtelierSelection=sel;
     this.refreshPanels(true);
    },
@@ -248,7 +253,7 @@ export default class HtmlAtelier extends Plugin {
 
  private activeHtmlView():HtmlFileView|null{
   const view=this.app.workspace.getActiveViewOfType(HtmlFileView);
-  if(view)return view;
+  if(view)return view.file&&view.session?.filePath===view.file.path?view:null;
   // 点击侧栏后,真正的文档由宿主保留。不能取第一个后台标签,否则在 B 的
   // 侧栏里点击保存/撤销可能修改 A。相同文件多开时优先最近激活的视图。
   const file=this.app.workspace.getActiveFile();
@@ -260,35 +265,47 @@ export default class HtmlAtelier extends Plugin {
  // ---- 会话与保存(§12.4/F26) ----
  private pendingSessions=new Map<string,Promise<DocumentSession>>();
  async getSession(file:TFile):Promise<DocumentSession>{
-  const existing=this.sessions.get(file.path);
+  const path=file.path;
+  const existing=this.sessions.get(path);
   if(existing)return existing;
-  const pending=this.pendingSessions.get(file.path);
+  const pending=this.pendingSessions.get(path);
   if(pending)return pending;
-  const load=this.loadSession(file);
-  this.pendingSessions.set(file.path,load);
-  try{return await load;}finally{this.pendingSessions.delete(file.path);}
+  const load=this.loadSession(file,path);
+  this.pendingSessions.set(path,load);
+  try{return await load;}finally{this.pendingSessions.delete(path);}
  }
- private async loadSession(file:TFile):Promise<DocumentSession>{
+ private async loadSession(file:TFile,path:string):Promise<DocumentSession>{
   const disk=await this.app.vault.read(file);
+  if(file.path!==path)return this.getSession(file);
   // 磁盘快照是 Remote,不是草稿的共同基准。否则重开后合并会把磁盘独有的改动当成本地删除。
-  const recovered=await this.drafts.recover(file,disk).catch(()=>null);
+  const recovered=await this.drafts.recover(file,disk).catch((e:unknown)=>{
+   new Notice(this.t('noticeDraftReloadFailed'),8000);
+   throw e;
+  });
+  if(file.path!==path)return this.getSession(file);
   const session=new DocumentSession(file.path,recovered?.baseSource??disk,recovered?.workingSource??disk,
    {maxEvents:this.settings.editor.historyLimit,maxBytes:32*1024*1024,mergeDelayMs:this.settings.editor.mergeDelayMs},
    // nowRevision 必须继承草稿里的 revision:草稿层按单调 revision 拒绝旧写入,新会话若从 0 开始,
    // 则重开后前 N 次编辑(N = 上次会话最终 revision)全部被拒、备份静默失效
    // (审计 round4 BUG 3:实测 39 次连续失败)。
    recovered?.revision??0);
-  if(recovered)session.contentState=recovered.conflict?'conflict':'dirty';
+  if(recovered)session.contentState=recovered.conflict?'conflict':session.dirty?'dirty':'clean';
   // 初始草稿状态:关闭备份 → disabled;恢复出草稿 → saved(记录确实存在);
   // 否则 idle(干净,不显示草稿文案)。此前恒为初始值 'disabled',一打开就谎报"备份已关闭"。
-  session.draftStatus=this.settings.drafts.enabled?(recovered?'saved':'idle'):'disabled';
+  session.draftStatus=this.settings.drafts.enabled?(recovered&&(session.dirty||recovered.conflict)?'saved':'idle'):'disabled';
   this.sessions.set(file.path,session);
   return session;
  }
 
+ private flushSessionSources(session:DocumentSession):boolean{
+  return this.htmlViews().every(v=>v.session!==session||v.flushSourceSync());
+ }
+
  async saveFile(file:TFile,session:DocumentSession,quiet=false):Promise<boolean>{
+  // FileView.file 可能已切到新文件,旧会话仍在卸载。相同的原文不能证明文件身份。
+  if(file.path!==session.filePath||this.sessions.get(file.path)!==session)return false;
   const view=this.activeHtmlView();
-  for(const v of this.htmlViews())if(v.session===session&&!v.flushSourceSync())return false;
+  if(!this.flushSessionSources(session))return false;
   if(view?.session===session)view.saveFocus();
   const io:SessionIO={process:async decide=>{
    try{
@@ -306,7 +323,8 @@ export default class HtmlAtelier extends Plugin {
   }};
   const outcome=await session.save(io);
   if(outcome.result==='written'){
-   await this.drafts.clearDraft(file.path,session);
+   // 卸载中的编辑器可能刚在保存锁释放时补交了新内容,不能取消它的草稿。
+   if(!session.dirty&&!await this.drafts.clearDraft(file.path,session))new Notice(this.t('noticeDraftCleanupFailed'),8000);
    // 保存写入的就是预览正在显示的 workingSource(session.save 只前移 baseSource,
    // 不改内容/revision),预览无需重建:原地清掉修改高亮即可。此前这里 renderFrame(true)
    // 先 empty 再等 srcdoc 异步构建,中间露出一帧空白(screencast 实测 40ms 处整帧白)。
@@ -359,8 +377,8 @@ export default class HtmlAtelier extends Plugin {
   if(checking)return true;
   if(!view.flushSourceSync())return false;
   try{
-   session[direction]();
-   this.afterHistoryMove(session);
+   const {event}=session[direction]();
+   this.afterHistoryMove(session,event.steps.some(step=>step.kind==='source'));
   }catch(e){new Notice(e instanceof Error?e.message:String(e));}
   return true;
  }
@@ -369,8 +387,9 @@ export default class HtmlAtelier extends Plugin {
  // 内容后磁盘残留撤销前的旧草稿(onunload 只 flush 脏会话,删不掉它),重启后被
  // recover 当成未保存修改复活。现在按普通编辑处理:变干净 → 立即删草稿回 idle;
  // 仍有未保存修改 → 重新排队备份。
- private afterHistoryMove(session:DocumentSession){
+ private afterHistoryMove(session:DocumentSession,sourceEdit:boolean){
   for(const v of this.htmlViews())if(v.session===session){
+   if(sourceEdit){v.renderFrame(true);continue;}
    v.syncSourceFromSession();
    v.syncTextNodes();
    v.applyChangeHighlights();
@@ -583,6 +602,7 @@ export default class HtmlAtelier extends Plugin {
     // 同一文件多开时,切换到另一个编辑器之前同步已确认的输入。
     if(this.active&&this.active!==view&&this.active.session===view.session)this.active.flushSourceSync(false);
     this.active=view;
+    (window as unknown as {htmlAtelierSelection?:SelectionInfo|null}).htmlAtelierSelection=view.selected;
     if(this.panelNeeded()&&!this.sidebar.isSuppressed())void this.showPanel(false);
     this.refreshPanels();
     this.prevLeafWasHtml=true;
@@ -752,48 +772,56 @@ export default class HtmlAtelier extends Plugin {
   },this.app).open();
  }
 
- private openConflict(){
-  const v=this.activeHtmlView();
-  if(!v?.file||!v.session||v.session.contentState!=='conflict'||!v.flushSourceSync())return;
-  new ConflictModal(this.t,v.file,v.session,this.merge,()=>{v.renderFrame(true);this.refreshPanels();},
-   ()=>this.commitMerged(v),()=>this.adoptDiskFor(v),this.app).open();
+ private refreshSession(session:DocumentSession){
+  for(const view of this.htmlViews())if(view.session===session)view.renderFrame(true);
+  this.refreshPanels(true);
  }
 
- // 合并结果落盘:先备份草稿,再写 vault,最后如实返回结果。
- // 顺序很关键——先草稿后写盘,保证"已解决的合并"在任何失败下都还能恢复(审计 round4 BUG 5)。
- private async commitMerged(v:HtmlFileView):Promise<'written'|'conflict'|'missing'|'io-error'>{
-  if(!v.file||!v.session)return 'io-error';
-  await this.drafts.flush(v.session).catch(()=>{});
-  const ok=await this.saveFile(v.file,v.session,true);
-  if(ok)return 'written';
-  const state=v.session.contentState;
-  if(state==='conflict')return 'conflict';
-  if(state==='missing')return 'missing';
+ private openConflict(){
+  const v=this.activeHtmlView();
+  if(!v?.file||!v.session||v.session.contentState!=='conflict'||!this.flushSessionSources(v.session))return;
+  // 对话框存活期间同一个 leaf 可以改开别的文件。始终绑定最初比较的文件与会话。
+  const {file,session}=v;
+  new ConflictModal(this.t,file,session,this.merge,()=>this.refreshSession(session),
+   ()=>this.commitMerged(file,session),()=>this.adoptDiskFor(file,session),this.app,
+   ()=>this.sessions.get(file.path)===session&&this.flushSessionSources(session)).open();
+ }
+
+ private async commitMerged(file:TFile,session:DocumentSession):Promise<'written'|'conflict'|'missing'|'io-error'>{
+  // 选择全部磁盘内容时合并稿已经在盘上,不应再写一次或误报写入失败。
+  if(!session.dirty){
+   if(!await this.drafts.clearDraft(file.path,session))new Notice(this.t('noticeDraftCleanupFailed'),8000);
+   return 'written';
+  }
+  // 同步所有编辑器后再等待异步备份,否则期间的输入会基于合并前的旧文本。
+  this.refreshSession(session);
+  const revision=session.revision;
+  await this.drafts.flush(session);
+  if(session.draftStatus==='failed')new Notice(this.t('noticeDraftPersistFailed'),8000);
+  if(session.revision!==revision||this.htmlViews().some(v=>v.session===session&&v.hasPendingSource()))return 'io-error';
+  if(await this.saveFile(file,session,true))return 'written';
+  if(session.contentState==='conflict')return 'conflict';
+  if(session.contentState==='missing')return 'missing';
   return 'io-error';
  }
 
- // 采用磁盘版本("使用磁盘版本(放弃草稿)")。必须:
- // 1) 捕获 adoptRemote 的抛错(会话忙时它会抛),否则弹窗卡住且用户毫无提示;
- // 2) 真的删掉被放弃的草稿,否则下次打开会作为冲突复活(审计 round4 BUG 8)。
- private async adoptDiskFor(v:HtmlFileView):Promise<boolean>{
-  if(!v.file||!v.session){new Notice(this.t('panelNoActiveHtml'));return false;}
-  const disk=await this.readOrNull(v.file);
-  if(disk===null){
-   // 文件已不在:无法采用磁盘版本。此时**故意保留草稿**——它是用户唯一的副本,
-   // 删掉等于把还能救的内容彻底丢掉(与探测脚本"点了放弃就该删"的期望不同,以安全为先)。
-   new Notice(this.t('conflictDiskMissing'),8000);
+ private async adoptDiskFor(file:TFile,session:DocumentSession):Promise<boolean>{
+  if(!this.flushSessionSources(session))return false;
+  const revision=session.revision;
+  const disk=await this.readOrNull(file);
+  if(disk===null){new Notice(this.t('conflictDiskMissing'),8000);return false;}
+  if(!this.flushSessionSources(session)||session.revision!==revision||this.sessions.get(file.path)!==session){
+   new Notice(this.t('conflictExpired'));
    return false;
   }
-  try{
-   v.session.adoptRemote(disk);
-  }catch(e){
-   new Notice(e instanceof Error?e.message:String(e),7000);
+  try{session.adoptRemote(disk);}
+  catch(e){new Notice(e instanceof Error?e.message:String(e),7000);return false;}
+  this.refreshSession(session);
+  if(!await this.drafts.clearDraft(file.path,session)){
+   new Notice(this.t('noticeDraftCleanupFailed'),8000);
    return false;
   }
-  await this.drafts.clearDraft(v.file.path,v.session).catch(()=>{});
-  v.renderFrame(true);
-  this.refreshPanels();
-  new Notice(this.t('statusClean'));
+  if(!session.dirty)new Notice(this.t('statusClean'));
   return true;
  }
 
@@ -806,8 +834,7 @@ export default class HtmlAtelier extends Plugin {
 
  private adoptRemote(){
   const v=this.activeHtmlView();
-  if(!v)return;
-  void this.adoptDiskFor(v);
+  if(v?.file&&v.session)void this.adoptDiskFor(v.file,v.session);
  }
 
  private async migrateV1Drafts(legacy:LegacyStored['drafts']){
